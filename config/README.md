@@ -25,7 +25,10 @@
     "padding": 0
   },
   "preferredNotifChannel": "terminal_bell",
-  "outputStyle": "Concise"
+  "outputStyle": "Concise",
+  "env": {
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+  }
 }
 ```
 
@@ -42,6 +45,7 @@
 | 5 | `statusLine` | `{"type":"command",`<br>`"command":"npx -y ccstatusline@latest",`<br>`"padding":0}` | 无状态栏 | 第三方状态栏 [ccstatusline](https://github.com/sirmalloc/ccstatusline)；其自身配置与安装见 [ccstatusline/](ccstatusline/) |
 | 6 | `preferredNotifChannel` | `"terminal_bell"` \*\* | `"auto"` | 默认 auto 仅在 iTerm2/Ghostty/Kitty 发桌面通知、其余终端静默；bell 字符可穿透远程/多路复用终端，任何环境下可靠 |
 | 7 | `outputStyle` | `"Concise"` | `"default"` | 简洁风格（结果先行、省略过程叙述），置于用户全局层对所有项目生效 |
+| 8 | `env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` | `"1"` | 未设置（全开） | 关闭非必要联网：遥测指标、错误报告、自动更新、`/feedback`、release notes、feature flag 拉取等；代价是 Remote Control 等依赖 feature flag 的功能不可用。设为 `0`/`false` 同样生效，恢复只能删除该键 |
 
 \* 当前版本语义为「缺省或 `true` 均开启」，显式 `true` 属与默认一致的意图声明（历史版本默认为关）。
 
