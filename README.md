@@ -9,13 +9,14 @@ Claude Code 配置库：集中维护 skills、config（settings）、MCP/plugin�
 | Skill | 说明 | 触发 |
 |-------|------|------|
 | [codex-review-loop](skills/codex-review-loop/) | 外部 Codex CLI 审查关卡：只读沙箱审查 + 严格修改边界 + 循环修复验证，herdr 交互式 pane / codex exec 双模式 | "codex review"、"外部审查" |
+| [hfork](skills/hfork/) | 在新 herdr tab 中以独立前台进程分叉当前会话，Claude Code / Codex / AGY 通用：自动识别宿主与会话 ID，setsid 后台等源 pane 进入 idle 后再开 tab，避免分叉读到未闭合的对话记录；不依赖 hook | "/hfork"、"$hfork"、"herdr fork" |
 | [remote-desktop-setup](skills/remote-desktop-setup/) | headless Linux 主机一键装远程桌面：XFCE + Xorg dummy 虚拟显示器 + RustDesk 服务 + Chrome + 中日韩字体，内置 lightdm 不拉起 Xorg、锁屏黑屏、pkill 误杀 SSH 等坑的规避，幂等可重跑 | "给 X 装远程桌面"、"配置 RustDesk"、"/remote-desktop-setup &lt;host&gt;" |
 | [repo-memory](skills/repo-memory/) | GitHub issue 作为项目云 memory：遗留 bug / 未开发 feature 迁移成结构化 issue，多机多 harness 共享读写，PR 以 `Fixes #N` 闭环 | "/repo-memory init"、"/repo-memory migrate"、"迁移 memory 到 issue"、"看 backlog" |
 | [security-audit](skills/security-audit/) | 第三方代码安全审计：后门 / 窃钥 / 供应链攻击六阶段扫描，L1 源码 → L2 依赖 → L3 深审 | "audit this repo"、"is this safe"、"/security-audit <repo-url>" |
 
 ## herdr
 
-[herdr/](herdr/) — 无头服务器 + mosh/ssh 远程场景下的 herdr agent 状态提醒三件套：BEL 提示音 shim（穿 mosh 的终端铃）、toast 弹窗配置、终端标题状态面板（[mev15/herdr-ghostty-tab-title](https://github.com/mev15/herdr-ghostty-tab-title) fork 插件，`⠹ node 🟡2 🔴1 🔵1`）。详见 [herdr/README.md](herdr/README.md)。另有 [herdr/hfork/](herdr/hfork/)：`/hfork` 命令,在新 herdr tab 中 fork 当前 Claude Code 会话（hook 拦截 + slash command 降级双路径）。
+[herdr/](herdr/) — 无头服务器 + mosh/ssh 远程场景下的 herdr agent 状态提醒三件套：BEL 提示音 shim（穿 mosh 的终端铃）、toast 弹窗配置、终端标题状态面板（[mev15/herdr-ghostty-tab-title](https://github.com/mev15/herdr-ghostty-tab-title) fork 插件，`⠹ node 🟡2 🔴1 🔵1`）。详见 [herdr/README.md](herdr/README.md)。在 herdr tab 中分叉会话见 [hfork](skills/hfork/) skill。
 
 ## tg-send
 
@@ -34,7 +35,7 @@ cd claude-config && ./install.sh   # 全部 skill 软链到 ~/.claude/skills/；
 ln -s "$PWD/skills/security-audit" ~/.claude/skills/security-audit
 ```
 
-`install.sh` 软链 `skills/`（原创部分）；`third-party/` 中的外部 skill 需手动逐个软链，属显式启用。SKILL.md 是 Claude/Codex 共用格式，双平台名单内的 skill（repo-memory、security-audit）会同步软链到 `~/.codex/skills/`（仅当本机装有 Codex）；codex-review-loop 语义是「Claude 调 Codex 外审」，只装 Claude 侧。
+`install.sh` 软链 `skills/`（原创部分）；`third-party/` 中的外部 skill 需手动逐个软链，属显式启用。SKILL.md 是 Claude/Codex 共用格式，双平台名单内的 skill（hfork、repo-memory、security-audit）会同步软链到 `~/.codex/skills/`（仅当本机装有 Codex）；codex-review-loop 语义是「Claude 调 Codex 外审」，只装 Claude 侧。
 
 ## third-party 收录规范
 
