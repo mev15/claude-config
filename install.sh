@@ -8,9 +8,9 @@ TARGET_DIR="${SKILLS_DIR:-$HOME/.claude/skills}"
 CODEX_TARGET_DIR="${CODEX_SKILLS_DIR:-$HOME/.codex/skills}"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# 双平台名单：SKILL.md 仅用 name+description 且正文无宿主专有引用的 skill 才可进入。
+# 双平台名单：正文无宿主专有引用、或已显式适配多宿主（如 hfork 自动识别 Claude/Codex）的 skill 才可进入。
 # codex-review-loop 语义是「Claude 调 Codex 外审」，装进 Codex 即自审自查，永不进名单。
-DUAL_PLATFORM=(repo-memory security-audit)
+DUAL_PLATFORM=(hfork repo-memory security-audit)
 
 link_skill() {
   local src="$1" dest="$2"
