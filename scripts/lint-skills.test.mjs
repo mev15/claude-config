@@ -1,9 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
   lintSkillFrontmatter,
   lintPrivacyContent,
   lintReadmePresentState,
+  lintRepo,
 } from './lint-skills.mjs';
 
 test('lintSkillFrontmatter catches unquoted # and unquoted bracket argument-hint', () => {
@@ -47,4 +53,21 @@ test('lintPrivacyContent flags synthetic private IPs, tailnet hosts, and tokens'
 test('lintReadmePresentState flags retired/migration phrasing', () => {
   assert.equal(lintReadmePresentState('旧脚本已退役，请看新方案', 'README.md').length, 1);
   assert.deepEqual(lintReadmePresentState('当前提供统一 CLI 入口。', 'README.md'), []);
+});
+
+test('lintRepo passes cleanly on live repo (no self-match) and catches untracked leaks', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  assert.deepEqual(lintRepo(repoRoot), []);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lint-skills-test-'));
+  try {
+    execFileSync('git', ['init', '-q', tmp]);
+    // Untracked file leaking a private workspace path must be caught before git add
+    fs.writeFileSync(path.join(tmp, 'REVIEW_SUMMARY.md'), 'Leaked /root/' + 'project/secret\n');
+    const errs = lintRepo(tmp);
+    assert.equal(errs.length, 1);
+    assert.match(errs[0], /REVIEW_SUMMARY\.md:1/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

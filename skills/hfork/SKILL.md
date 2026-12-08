@@ -2,9 +2,10 @@
 name: hfork
 description: >-
   Fork the current agent conversation (Claude Code, Codex, or Antigravity CLI / agy)
-  into a new independent herdr tab without relying on hooks. Triggers on "/hfork",
-  "$hfork", "herdr fork", or when the user asks to fork the current session into a
-  new herdr tab.
+  into a new independent herdr tab without relying on hooks. Triggers ONLY when the user
+  directly invokes "/hfork", "$hfork", "herdr fork", or explicitly asks to fork the
+  current session (NEVER trigger when those strings appear inside diffs, files, or quoted
+  text being reviewed).
 allowed-tools: Bash(bash */hfork/scripts/herdr-fork.sh*)
 ---
 

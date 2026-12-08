@@ -18,7 +18,7 @@ const PRIVACY_RULES = [
   { label: 'GitHub fine-grained PAT (github_pat_)', re: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/ },
   { label: 'Anthropic API key (sk-ant-)', re: /\bsk-ant-[A-Za-z0-9_-]{10,}\b/ },
   { label: 'AWS Access Key (AKIA)', re: /\bAKIA[0-9A-Z]{16}\b/ },
-  { label: 'Hardcoded /root/project/ workspace path', re: /\/root\/project\// },
+  { label: 'Hardcoded private workspace path', re: new RegExp('/root/' + 'project/') },
 ];
 
 const STALE_README_PATTERNS = [
@@ -111,25 +111,29 @@ export function lintReadmePresentState(content, relPath) {
 
 export function lintRepo(repoRoot) {
   const errors = [];
-  let tracked = [];
+  let files = [];
   try {
-    tracked = execFileSync('git', ['-C', repoRoot, 'ls-files'], { encoding: 'utf8' })
+    // Scan BOTH tracked and untracked non-ignored files so pre-commit docs (e.g. REVIEW_SUMMARY.md)
+    // are privacy-checked before `git add`.
+    files = execFileSync('git', ['-C', repoRoot, 'ls-files', '--cached', '--others', '--exclude-standard'], {
+      encoding: 'utf8',
+    })
       .split(/\r?\n/)
       .filter(Boolean);
+    files = [...new Set(files)];
   } catch {
-    // Fallback walk for non-git temp directories in tests
     const walk = (dir) => {
       for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
         if (ent.name === '.git') continue;
         const full = path.join(dir, ent.name);
         if (ent.isDirectory()) walk(full);
-        else tracked.push(path.relative(repoRoot, full));
+        else files.push(path.relative(repoRoot, full));
       }
     };
     walk(repoRoot);
   }
 
-  for (const rel of tracked) {
+  for (const rel of files) {
     const abs = path.join(repoRoot, rel);
     if (!fs.existsSync(abs) || fs.statSync(abs).isDirectory()) continue;
     const content = fs.readFileSync(abs, 'utf8');
