@@ -16,7 +16,7 @@ description: Use when code implementation or test writing is complete and needs 
 | 阶段 | 触发时机 | review_type |
 |------|----------|-------------|
 | Test | 测试代码编写完成后 | `test` |
-| Code | `subagent-driven-development` 每个 task 的 code-quality-review 通过后 | `code` |
+| Code | 每个 task 的实现与基础质量检查通过后 | `code` |
 
 **顺序铁律：test review 必须先于 code review，不可对调。**
 先确认"验收标准"（测试）是否正确，再审查实现代码，符合 TDD 先行理念——测试没审对，code review 就是在错误的验收标准下进行。
@@ -169,17 +169,18 @@ herdr agent read "$AGENT" --source recent-unwrapped --lines 400 --format text
 #### Mode B: codex exec（非 herdr 环境）
 
 ```bash
-codex exec -s read-only -o "$REVIEW_DIR/output.txt" "<review-prompt>"
+codex exec -s read-only -o "$REVIEW_DIR/output.txt" "<review-prompt>" < /dev/null
 ```
 
 | 参数 | 作用 |
 |------|------|
 | `-s read-only` | 沙箱只读，保证 Codex 不修改任何代码 |
 | `-o <file>` | 将审查报告写入文件 |
+| `< /dev/null` | 关闭非交互 Bash 的 stdin，防止 `codex exec` 阻塞等待输入 |
 
 注：codex ≥0.145 已弃用 `--full-auto`（exec 本身即非交互自动执行），不要再加回。
 
-**超时处理：** 设置 Bash timeout 为 300 秒（5 分钟）。如果超时，汇报给用户并建议减小审查范围。
+**超时处理：** 设置 Bash timeout 为 600 秒（10 分钟，与 Mode A 一致，避免短超时中断深度审查）。如果超时，汇报给用户并建议减小审查范围。
 
 ### Step 4: Read and Parse Report
 
@@ -251,11 +252,11 @@ herdr pane close "$PANE_ID"
 
 ## Integration with Existing Workflow
 
-### 与 subagent-driven-development 集成
+### 任务流集成
 
 ```
 每个 Task:
-  implementer → spec-review → code-quality-review
+  implement → self-check / quality-review
        ↓ (全部通过)
   codex-review-loop(type=test)    ← 先审测试，只改测试代码
        ↓ (通过)
@@ -304,7 +305,8 @@ herdr pane close "$PANE_ID"
 - 跳过 re-review（修复后必须验证）
 - 在有 Critical（边界内）问题时继续下一阶段
 - 越界修复（code review 时改测试，test review 时改源码或跑测试）
-- 盲目接受 Codex 的所有建议（用 `receiving-code-review` skill 的原则评估）
+- 盲目接受 Codex 的所有建议（须基于源码与技术证据逐条独立评估，误报直接 push back）
+- 未经用户确认擅自用内部审查代理替代外部 Codex，或降低既定推理强度（effort）
 - 让 Codex 修改代码（始终 `-s read-only`）
 - 在未读取 review 报告时声称"审查通过"
 - test review 时运行测试或修改项目源代码

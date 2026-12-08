@@ -331,7 +331,7 @@ Grep patterns (case-insensitive):
 
 ```bash
 # Source files with lines > 500 chars (excluding dist/build/vendor/node_modules)
-awk 'length > 500 {print FILENAME ":" NR}' $(find . -name "*.js" -o -name "*.ts" -not -path "*/node_modules/*" -not -path "*/dist/*" -not -path "*/build/*" -not -path "*/vendor/*")
+awk 'length > 500 {print FILENAME ":" NR}' $(find . \( -name "*.js" -o -name "*.ts" \) -not -path "*/node_modules/*" -not -path "*/dist/*" -not -path "*/build/*" -not -path "*/vendor/*")
 ```
 
 ## Severity Classification
