@@ -1,0 +1,162 @@
+#!/usr/bin/env node
+/**
+ * Repository lint for claude-config:
+ *  1. Validates YAML frontmatter in every skills/<name>/SKILL.md (catches unquoted `#` truncation
+ *     and unquoted bracket sequences like `argument-hint: [init|migrate]`).
+ *  2. Scans tracked files for accidental secrets or private network/workspace leaks.
+ *  3. Flags historical migration wording in README files (READMEs describe present state only).
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const PRIVACY_RULES = [
+  { label: 'Tailscale host IP (100.64.0.0/10)', re: /\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b(?!\/10\b)/ },
+  { label: 'Tailnet FQDN (*.ts.net)', re: /[A-Za-z0-9_-]+\.ts\.net\b/i },
+  { label: 'GitHub classic PAT (ghp_)', re: /\bghp_[A-Za-z0-9]{20,}\b/ },
+  { label: 'GitHub fine-grained PAT (github_pat_)', re: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/ },
+  { label: 'Anthropic API key (sk-ant-)', re: /\bsk-ant-[A-Za-z0-9_-]{10,}\b/ },
+  { label: 'AWS Access Key (AKIA)', re: /\bAKIA[0-9A-Z]{16}\b/ },
+  { label: 'Hardcoded /root/project/ workspace path', re: /\/root\/project\// },
+];
+
+const STALE_README_PATTERNS = [
+  /已退役/,
+  /相比旧方案/,
+  /原方案为/,
+];
+
+/**
+ * Validate SKILL.md YAML frontmatter without external dependencies.
+ * Specifically catches:
+ *  - missing frontmatter delimiters or required name/description
+ *  - unquoted `#` in single-line description/argument-hint (YAML silently truncates as comment!)
+ *  - unquoted `[...]` flow sequence on string fields like `argument-hint`
+ */
+export function lintSkillFrontmatter(content, relPath) {
+  const errors = [];
+  const lines = content.split(/\r?\n/);
+  if (lines[0]?.trim() !== '---') {
+    return [`${relPath}: missing opening YAML frontmatter delimiter '---'`];
+  }
+  const endIdx = lines.slice(1).findIndex((l) => l.trim() === '---');
+  if (endIdx < 0) {
+    return [`${relPath}: missing closing YAML frontmatter delimiter '---'`];
+  }
+  const fmLines = lines.slice(1, endIdx + 1);
+  let hasName = false;
+  let hasDesc = false;
+
+  for (let i = 0; i < fmLines.length; i++) {
+    const line = fmLines[i];
+    const lineNo = i + 2;
+    const m = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
+    if (!m) continue;
+    const [, key, rawVal] = m;
+    const val = rawVal.trim();
+
+    if (key === 'name' && val) hasName = true;
+    if (key === 'description') hasDesc = true;
+
+    if (!val || val === '>' || val === '>-' || val === '|' || val === '|-') continue;
+    const isQuoted =
+      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+      (val.startsWith("'") && val.endsWith("'") && val.length >= 2);
+
+    if (!isQuoted) {
+      if (/(?:^|\s)#/.test(val)) {
+        errors.push(
+          `${relPath}:${lineNo}: unquoted '#' in YAML field '${key}' will be silently truncated as a comment; quote the value`,
+        );
+      }
+      if ((key === 'argument-hint' || key === 'description') && val.startsWith('[') && val.endsWith(']')) {
+        errors.push(
+          `${relPath}:${lineNo}: unquoted '[...]' in YAML string field '${key}' parses as an array; quote the value`,
+        );
+      }
+    }
+  }
+
+  if (!hasName) errors.push(`${relPath}: frontmatter missing required 'name'`);
+  if (!hasDesc) errors.push(`${relPath}: frontmatter missing required 'description'`);
+  return errors;
+}
+
+export function lintPrivacyContent(content, relPath) {
+  const errors = [];
+  const lines = content.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    for (const { label, re } of PRIVACY_RULES) {
+      if (re.test(lines[i])) {
+        errors.push(`${relPath}:${i + 1}: potential secret/privacy leak (${label})`);
+      }
+    }
+  }
+  return errors;
+}
+
+export function lintReadmePresentState(content, relPath) {
+  const errors = [];
+  const lines = content.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    for (const re of STALE_README_PATTERNS) {
+      if (re.test(lines[i])) {
+        errors.push(`${relPath}:${i + 1}: README mentions retired/historical migration phrasing (${re}); describe present state only`);
+      }
+    }
+  }
+  return errors;
+}
+
+export function lintRepo(repoRoot) {
+  const errors = [];
+  let tracked = [];
+  try {
+    tracked = execFileSync('git', ['-C', repoRoot, 'ls-files'], { encoding: 'utf8' })
+      .split(/\r?\n/)
+      .filter(Boolean);
+  } catch {
+    // Fallback walk for non-git temp directories in tests
+    const walk = (dir) => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (ent.name === '.git') continue;
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) walk(full);
+        else tracked.push(path.relative(repoRoot, full));
+      }
+    };
+    walk(repoRoot);
+  }
+
+  for (const rel of tracked) {
+    const abs = path.join(repoRoot, rel);
+    if (!fs.existsSync(abs) || fs.statSync(abs).isDirectory()) continue;
+    const content = fs.readFileSync(abs, 'utf8');
+
+    if (/^skills\/[^/]+\/SKILL\.md$/.test(rel)) {
+      errors.push(...lintSkillFrontmatter(content, rel));
+    }
+
+    // Skip this lint's own test file from synthetic leak patterns
+    if (rel !== 'scripts/lint-skills.test.mjs') {
+      errors.push(...lintPrivacyContent(content, rel));
+    }
+
+    if (path.basename(rel) === 'README.md') {
+      errors.push(...lintReadmePresentState(content, rel));
+    }
+  }
+  return errors;
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const errors = lintRepo(repoRoot);
+  if (errors.length > 0) {
+    for (const e of errors) console.error(`ERROR: ${e}`);
+    process.exit(1);
+  }
+  console.log('OK: all skill frontmatter, privacy, and README checks passed.');
+}
