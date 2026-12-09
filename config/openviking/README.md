@@ -36,7 +36,7 @@ bash /tmp/openviking-install/examples/memory-plugin-shared/install.sh \
 | `--harness claude,codex,antigravity` | 按目标机器实际安装的宿主裁剪；不加 `cli` 即跳过 `ov` CLI 安装 |
 | `--no-statusline` | 保留 Claude Code 现有状态栏配置（如 [ccstatusline](../ccstatusline/)），不被安装器覆盖 |
 
-已知现象：部分环境下安装脚本最后一步 `[6/6]` 调用 `codex plugin list` 可能长时间阻塞；此时 `[1/6]–[5/6]` 已完成落盘，可中断该步后直接执行第 5 节的体检命令。
+已知现象：部分环境下安装脚本最后一步 `[6/6]` 调用 `codex plugin list` 可能长时间阻塞；此时 `[1/6]–[5/6]` 已完成落盘，可中断该步后直接执行第 6 节的体检命令。
 
 ## 3. 统一写入 `~/.openviking/ovcli.conf`（权限 `0600`）
 
@@ -72,7 +72,38 @@ chmod 600 ~/.openviking/ovcli.conf
 | `skillCatalog` | `false` | `true` | 启动时不请求 `GET /api/v1/skills`（Skills 由独立渠道管理时省去多余启动请求） |
 | `autoRecall` | `false` | `true` | 关闭每轮提问时的同步自动召回；保留 `SessionStart` 启动注入、后台异步 `Stop` 采集，以及按需调用 OpenViking MCP `find` / `search` / `read` |
 
-## 4. 检查各仓库 `.git/config` 的 SSH Host Alias
+## 4. 关闭宿主原生自动记忆
+
+三端统一改由 OpenViking 承载跨会话记忆后，需关闭各宿主内置的自动记忆功能，避免同一会话内双记忆并行注入、双向写回分裂或内容漂移：
+
+- **Claude Code**：在 `~/.claude/settings.json` 合并写入：
+
+  ```json
+  {
+    "autoMemoryEnabled": false
+  }
+  ```
+
+  确认各项目 `.claude/settings.json` / `.claude/settings.local.json` 中不存在 `"autoMemoryEnabled": true` 覆盖（若需通过环境变量在所有作用域强制禁用，可设 `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`）。既有的 `~/.claude/projects/*/memory/` 本地历史文件不会被自动删除，仅停止自动加载与写入；已运行的会话需重启或新开后生效。
+
+- **Codex**：在用户级 `~/.codex/config.toml` 的 `[features]` 段显式关闭：
+
+  ```toml
+  [features]
+  memories = false
+  ```
+
+  Codex 当前默认 `memories` 为 `false`，显式写入可防止后续升级变更默认值时重新启用（`codex features disable memories` 对默认关闭的项不会写入显式行，需直接编辑 `config.toml`）。同时核对已信任项目下的 `.codex/config.toml`、所用 profile 配置（`$CODEX_HOME/<name>.config.toml` 或旧版 `[profiles.<name>.features]`）及启动参数（`--enable memories` / `-c features.memories=true`）中不存在 `memories = true` 覆盖。改完后在默认环境及目标仓库目录下校验：
+
+  ```bash
+  codex features list | grep -E '^memories[[:space:]]'
+  ```
+
+  预期输出为 `memories ... false`（`codex features list` 不支持 `-p/--profile`，若使用 profile 需直接核对对应配置文件）。
+
+- **Antigravity CLI（`agy`）**：当前无内置跨会话自动记忆功能及对应的 `settings.json` 开关，无需额外配置。
+
+## 5. 检查各仓库 `.git/config` 的 SSH Host Alias
 
 OpenViking 原生插件默认按 `peer.source = "git"` 读取仓库 `.git/config` 中的 `[remote "origin"] url`，经小写化、去 `.git`、将 `/` 转为 `-` 后计算项目 `peer_id`（标准格式为 `github.com-<owner>-<repo>`）。
 
@@ -97,9 +128,9 @@ git -C /path/to/<REPO> ls-remote --heads origin main
 
 （若不便修改 `.git/config`，也可在仓库根目录放置 `.openviking/config.json` 或本地 `.openviking/config.local.json` 显式固定 `{"version": 1, "peer": {"id": "github.com-<owner>-<repo>"}}`；三端均读取该配置，但未入库的 `config.local.json` 不会自动带入新建的 git worktree。）
 
-## 5. Codex 信任 Hooks 与三端验证
+## 6. Codex 信任 Hooks 与三端验证
 
-### 5.1 Codex 首次信任 Hooks
+### 6.1 Codex 首次信任 Hooks
 
 Codex 安装插件后不会自动信任其 hooks，未信任前默认启动会跳过 OpenViking `SessionStart` 注入。需在目标机器交互启动一次 `codex`：
 
@@ -107,7 +138,7 @@ Codex 安装插件后不会自动信任其 hooks，未信任前默认启动会�
 - 若此前选了跳过，可在 Codex 会话内输入 `/hooks` 手动信任并启用 `openviking-memory` 条目，然后重启 Codex；
 - 插件升级若改变 hooks 定义或捆绑脚本，Codex 会要求重新审阅并信任。
 
-### 5.2 三端在线体检
+### 6.2 三端在线体检
 
 分别运行已安装宿主的体检脚本（按目标机器实际安装的宿主与版本号执行，先通过 `ls ~/.claude/plugins/cache/openviking/openviking-memory/` / `ls ~/.codex/plugins/cache/openviking/openviking-memory/` 确认实际 `<VERSION>` 目录，例如 `1.0.2`）：
 
@@ -124,7 +155,7 @@ node ~/.codex/plugins/cache/openviking/openviking-memory/<VERSION>/scripts/ov-me
 
 预期结果：退出码为 `0`、`0 failure(s)`（因配置了 `autoRecall: false`，体检会提示 1 条关闭注入路径的预期 warning；Codex 体检中 `codex plugin list` 若在 30 秒超时，其余检查仍会正常完成）。
 
-### 5.3 启动注入与项目隔离核验
+### 6.3 启动注入与项目隔离核验
 
 分别在**已有项目记忆的仓库目录**与**其他仓库 / 非 git 目录**新开会话，检查 `<openviking-context source="session-start">` 中的 `<available-memories>`：
 

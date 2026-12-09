@@ -65,4 +65,4 @@
 
 ## OpenViking
 
-Claude Code / Codex / Antigravity 三端原生记忆插件的多机安装、延迟与项目隔离配置及验证见 [openviking/](openviking/)。
+Claude Code / Codex / Antigravity 三端原生记忆插件的多机安装、宿主原生记忆关闭、延迟与项目隔离配置及验证见 [openviking/](openviking/)。
