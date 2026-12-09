@@ -37,14 +37,12 @@ claude mcp add -s user --transport http dune https://api.dune.com/mcp/v1 --heade
 |--------|-------------|------|----------|
 | rust-analyzer-lsp | claude-plugins-official | Rust LSP：定义 / 引用 / 诊断级代码导航 | `rustup component add rust-analyzer` |
 | typescript-lsp | claude-plugins-official | TypeScript LSP | `npm install -g typescript-language-server typescript` |
-| remember | claude-plugins-official | 分层会话记忆：会话开始注入历史，过程自动采集，`.remember/` 下按日 / 周滚动压缩 | 无 |
 
 安装（均来自官方 marketplace，开箱即用）：
 
 ```bash
 claude plugin install rust-analyzer-lsp@claude-plugins-official
 claude plugin install typescript-lsp@claude-plugins-official
-claude plugin install remember@claude-plugins-official
 ```
 
 安装完成后 `~/.claude/settings.json` 中对应的键如下，可用于核对或直接同步：
@@ -53,8 +51,7 @@ claude plugin install remember@claude-plugins-official
 {
   "enabledPlugins": {
     "rust-analyzer-lsp@claude-plugins-official": true,
-    "typescript-lsp@claude-plugins-official": true,
-    "remember@claude-plugins-official": true
+    "typescript-lsp@claude-plugins-official": true
   }
 }
 ```
