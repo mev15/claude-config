@@ -62,3 +62,7 @@
 ## Codex
 
 同机另一 harness（OpenAI Codex CLI）的审批与沙箱配置见 [codex/](codex/)——`approvals_reviewer` 把审批人交给模型，对应 Claude Code 的 `permissions.defaultMode: "auto"`。
+
+## OpenViking
+
+Claude Code / Codex / Antigravity 三端原生记忆插件的多机安装、延迟与项目隔离配置及验证见 [openviking/](openviking/)。
