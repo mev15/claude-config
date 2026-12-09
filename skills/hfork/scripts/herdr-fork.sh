@@ -314,7 +314,7 @@ if [ "$worker_ready" -ne 1 ]; then
     exit 1
   fi
   # set -C 失败可能是 worker 刚在超时边界占位，也可能是文件系统错误；
-  # 仅当确认本次 gate_file 确实包含 started 时才视作启动成功，否则清理锁并报错。
+  # 仅当确认本次 gate_file 确实包含 started 时才视作启动成功，否则保留锁并报告状态未确认。
   for _ in $(seq 1 10); do
     if [ "$(cat "$gate_file" 2>/dev/null || true)" = "started" ]; then
       worker_ready=1
