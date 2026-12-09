@@ -13,7 +13,15 @@ notify_err() {
 }
 
 run_worker() {
-  local agent="$1" session_id="$2" workspace="$3" cwd="$4" label="$5" src_pane="$6" wait_idle="$7"
+  local agent="$1" session_id="$2" workspace="$3" cwd="$4" label="$5" src_pane="$6" wait_idle="$7" gate="${8:-}"
+
+  if [ -n "$gate" ]; then
+    if ! ( set -C; echo "started" > "$gate" ) 2>/dev/null; then
+      echo "[$(date -Is)] worker aborted: parent timed out before startup"
+      rm -f "$gate"
+      exit 0
+    fi
+  fi
 
   echo "[$(date -Is)] worker start agent=$agent session=${session_id:-<last>} workspace=$workspace cwd=$cwd label=$label src_pane=${src_pane:-<none>} wait_idle=$wait_idle"
 
@@ -267,18 +275,22 @@ if [ "$SYNC_MODE" -eq 1 ]; then
 fi
 
 # 脱离当前进程组启动后台协程：先让本工具立刻返回、源会话收尾落盘进入 idle，再拉起新 tab
-# 先同步清空日志，并在父进程退出前等待 worker 写入首行启动日志，确认子进程已通过 setsid 切入独立 PGID/SID，
-# 避免像 AGY run_command 这样在主命令退出瞬间 SIGKILL 原进程组时误杀尚未完成 setsid 的后台 worker。
+# 先同步清空日志，并通过每调用独立的原子 gate 文件（O_CREAT|O_EXCL）与 worker 握手：
+# 1) 父进程退出前确认 worker 已进入 run_worker（即已完成 setsid 切入独立 PGID/SID），
+#    避免像 AGY run_command 这样在主命令退出瞬间 SIGKILL 原进程组时误杀后台 worker；
+# 2) 若启动超时，父进程先原子抢占 gate 再删去重锁，迟到 worker 见到已占位 gate 会直接退出，不会重复建 tab。
 : > "$log_file"
+gate_file="${log_file}.$$.gate"
+rm -f "$gate_file"
 if command -v setsid >/dev/null 2>&1; then
   if setsid -f true </dev/null >/dev/null 2>&1; then
-    setsid -f bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 </dev/null >>"$log_file" 2>&1
+    setsid -f bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 "$gate_file" </dev/null >>"$log_file" 2>&1
   else
-    setsid bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 </dev/null >>"$log_file" 2>&1 &
+    setsid bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 "$gate_file" </dev/null >>"$log_file" 2>&1 &
     disown 2>/dev/null || true
   fi
 else
-  nohup bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 </dev/null >>"$log_file" 2>&1 &
+  nohup bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 "$gate_file" </dev/null >>"$log_file" 2>&1 &
   disown 2>/dev/null || true
 fi
 
@@ -291,10 +303,15 @@ for _ in $(seq 1 60); do
   sleep 0.05
 done
 if [ "$worker_ready" -ne 1 ]; then
-  rm -f "$lock"
-  echo "错误: [$AGENT] 后台分叉 worker 启动超时（日志: $log_file）" >&2
-  [ -s "$log_file" ] && cat "$log_file" >&2
-  exit 1
+  if ( set -C; echo "aborted" > "$gate_file" ) 2>/dev/null; then
+    rm -f "$lock"
+    echo "错误: [$AGENT] 后台分叉 worker 启动超时（日志: $log_file）" >&2
+    [ -s "$log_file" ] && cat "$log_file" >&2
+    exit 1
+  fi
+  # worker 已在超时边界原子占位并进入 run_worker（已完成 setsid 脱离）
+  worker_ready=1
 fi
+rm -f "$gate_file"
 
 echo "OK [$AGENT]: 已排入分叉，本轮回复结束后将自动打开新 tab \"$label\"（源 session ${SESSION_ID:-latest}，日志: $log_file）"
