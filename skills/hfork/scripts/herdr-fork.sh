@@ -48,10 +48,12 @@ run_worker() {
       ;;
     auto)
       if [ -n "$src_pane" ]; then
-        local src_focused=""
-        src_focused=$(herdr pane current --pane "$src_pane" 2>/dev/null | jq -r '.result.pane.focused // false' 2>/dev/null || true)
-        if [ "$src_focused" = "true" ]; then
-          focus_flag="--focus"
+        local pane_json="" src_focused=""
+        if pane_json=$(herdr pane current --pane "$src_pane" 2>/dev/null); then
+          src_focused=$(printf '%s' "$pane_json" | jq -r '.result.pane.focused // false' 2>/dev/null || true)
+          if [ "$src_focused" = "true" ]; then
+            focus_flag="--focus"
+          fi
         fi
       fi
       ;;
