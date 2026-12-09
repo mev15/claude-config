@@ -13,21 +13,56 @@ notify_err() {
 }
 
 run_worker() {
-  local agent="$1" session_id="$2" workspace="$3" cwd="$4" label="$5" src_pane="$6" wait_idle="$7"
+  local agent="$1" session_id="$2" workspace="$3" cwd="$4" label="$5" src_pane="$6" wait_idle="$7" gate="${8:-}" focus_mode="${9:-auto}"
+
+  if [ -n "$gate" ]; then
+    if ! ( set -C; echo "started" > "$gate" ) 2>/dev/null; then
+      if [ -f "$gate" ]; then
+        echo "[$(date -Is)] worker aborted: parent timed out before startup"
+        rm -f "$gate"
+      else
+        echo "[$(date -Is)] worker aborted: failed to claim gate $gate"
+      fi
+      exit 0
+    fi
+  fi
 
   echo "[$(date -Is)] worker start agent=$agent session=${session_id:-<last>} workspace=$workspace cwd=$cwd label=$label src_pane=${src_pane:-<none>} wait_idle=$wait_idle"
 
   if [ "$wait_idle" = "1" ] && [ -n "$src_pane" ]; then
-    echo "[$(date -Is)] waiting for source pane $src_pane to become idle..."
-    if ! herdr agent wait "$src_pane" --until idle --timeout 30000; then
-      echo "[$(date -Is)] warn: wait idle timed out or failed, proceeding anyway"
+    echo "[$(date -Is)] waiting for source pane $src_pane to become idle/done..."
+    if ! herdr agent wait "$src_pane" --until idle --until done --timeout 30000; then
+      echo "[$(date -Is)] warn: wait idle/done timed out or failed, proceeding anyway"
     fi
     # 留出 transcript / SQLite / LS 落盘缓冲，防止读到未闭合的 tool_use
     sleep 0.6
   fi
 
+  local focus_flag="--no-focus"
+  case "$focus_mode" in
+    focus)
+      focus_flag="--focus"
+      ;;
+    no-focus)
+      focus_flag="--no-focus"
+      ;;
+    auto)
+      if [ -n "$src_pane" ]; then
+        local pane_json=""
+        if pane_json=$(herdr pane current --pane "$src_pane" 2>/dev/null) \
+          && printf '%s' "$pane_json" | jq -se 'length == 1 and .[0].result.pane.focused == true' >/dev/null 2>&1; then
+          focus_flag="--focus"
+        fi
+      fi
+      ;;
+    *)
+      notify_err "hfork 失败 [$agent]" "不支持的 focus 模式: $focus_mode"
+      exit 1
+      ;;
+  esac
+
   local out pane_id
-  if ! out=$(herdr tab create --workspace "$workspace" --cwd "$cwd" --label "$label" --focus 2>&1); then
+  if ! out=$(herdr tab create --workspace "$workspace" --cwd "$cwd" --label "$label" "$focus_flag" 2>&1); then
     notify_err "hfork 失败 [$agent]" "创建 tab 失败: $out"
     exit 1
   fi
@@ -36,7 +71,7 @@ run_worker() {
     notify_err "hfork 失败 [$agent]" "解析新 pane_id 失败: $out"
     exit 1
   fi
-  echo "[$(date -Is)] created tab label=$label pane=$pane_id"
+  echo "[$(date -Is)] created tab label=$label pane=$pane_id focus=$focus_flag"
 
   local start_args=()
   case "$agent" in
@@ -104,6 +139,7 @@ fi
 ARG_SESSION=""
 ARG_AGENT=""
 ARG_LABEL=""
+FOCUS_MODE="auto"
 DRY_RUN=0
 SYNC_MODE=0
 
@@ -133,6 +169,14 @@ while [ $# -gt 0 ]; do
       ARG_LABEL="${1#*=}"
       shift
       ;;
+    --focus)
+      FOCUS_MODE="focus"
+      shift
+      ;;
+    --no-focus)
+      FOCUS_MODE="no-focus"
+      shift
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
@@ -142,7 +186,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      echo "用法: herdr-fork.sh [--session <id>] [--agent claude|codex|agy] [--label <name>] [--sync] [--dry-run]"
+      echo "用法: herdr-fork.sh [--session <id>] [--agent claude|codex|agy] [--label <name>] [--focus|--no-focus] [--sync] [--dry-run]"
       exit 0
       ;;
     *)
@@ -227,7 +271,7 @@ label="${ARG_LABEL:-fork-$(date +%H%M%S)}"
 if [ "$DRY_RUN" -eq 1 ]; then
   mode="async(wait-idle)"
   [ "$SYNC_MODE" -eq 1 ] && mode="sync"
-  echo "DRY_RUN mode=$mode agent=$AGENT session_id=${SESSION_ID:-<--last>} label=$label cwd=$PWD workspace=${HERDR_WORKSPACE_ID:-<unset>} pane=${HERDR_PANE_ID:-<unset>}"
+  echo "DRY_RUN mode=$mode focus=$FOCUS_MODE agent=$AGENT session_id=${SESSION_ID:-<--last>} label=$label cwd=$PWD workspace=${HERDR_WORKSPACE_ID:-<unset>} pane=${HERDR_PANE_ID:-<unset>}"
   case "$AGENT" in
     claude) echo "CMD: herdr agent start $label --kind claude --pane <pane_id> -- --resume $SESSION_ID --fork-session" ;;
     codex)
@@ -261,17 +305,61 @@ src_pane="${HERDR_PANE_ID:-}"
 log_file="/tmp/herdr-hfork-${AGENT}-${label}.log"
 
 if [ "$SYNC_MODE" -eq 1 ]; then
-  run_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 0
+  run_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 0 "" "$FOCUS_MODE"
   echo "OK [$AGENT]: 新 tab \"$label\" 已启动分叉会话，源 session ${SESSION_ID:-latest}"
   exit 0
 fi
 
 # 脱离当前进程组启动后台协程：先让本工具立刻返回、源会话收尾落盘进入 idle，再拉起新 tab
+# 先同步清空日志，并通过每调用独立的原子 gate 文件（O_CREAT|O_EXCL）与 worker 握手：
+# 1) 父进程退出前确认 worker 已进入 run_worker（即已完成 setsid 切入独立 PGID/SID），
+#    避免像 AGY run_command 这样在主命令退出瞬间 SIGKILL 原进程组时误杀后台 worker；
+# 2) 若启动超时，父进程先原子抢占 gate 再删去重锁，迟到 worker 见到已占位 gate 会直接退出，不会重复建 tab。
+: > "$log_file"
+gate_file="${log_file}.$$.gate"
+rm -f "$gate_file"
 if command -v setsid >/dev/null 2>&1; then
-  setsid bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 </dev/null >"$log_file" 2>&1 &
+  if setsid -f true </dev/null >/dev/null 2>&1; then
+    setsid -f bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 "$gate_file" "$FOCUS_MODE" </dev/null >>"$log_file" 2>&1
+  else
+    setsid bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 "$gate_file" "$FOCUS_MODE" </dev/null >>"$log_file" 2>&1 &
+    disown 2>/dev/null || true
+  fi
 else
-  nohup bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 </dev/null >"$log_file" 2>&1 &
+  nohup bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 "$gate_file" "$FOCUS_MODE" </dev/null >>"$log_file" 2>&1 &
+  disown 2>/dev/null || true
 fi
-disown 2>/dev/null || true
+
+worker_ready=0
+for _ in $(seq 1 60); do
+  if [ "$(cat "$gate_file" 2>/dev/null || true)" = "started" ]; then
+    worker_ready=1
+    break
+  fi
+  sleep 0.05
+done
+if [ "$worker_ready" -ne 1 ]; then
+  if ( set -C; echo "aborted" > "$gate_file" ) 2>/dev/null; then
+    rm -f "$lock"
+    echo "错误: [$AGENT] 后台分叉 worker 启动超时（日志: $log_file）" >&2
+    [ -s "$log_file" ] && cat "$log_file" >&2
+    exit 1
+  fi
+  # set -C 失败可能是 worker 刚在超时边界占位，也可能是文件系统错误；
+  # 仅当确认本次 gate_file 确实包含 started 时才视作启动成功，否则保留锁并报告状态未确认。
+  for _ in $(seq 1 10); do
+    if [ "$(cat "$gate_file" 2>/dev/null || true)" = "started" ]; then
+      worker_ready=1
+      break
+    fi
+    sleep 0.02
+  done
+  if [ "$worker_ready" -ne 1 ]; then
+    echo "错误: [$AGENT] 后台分叉 worker 状态未确认（已保留去重锁以防重复建 tab，日志: $log_file）" >&2
+    [ -s "$log_file" ] && cat "$log_file" >&2
+    exit 1
+  fi
+fi
+rm -f "$gate_file"
 
 echo "OK [$AGENT]: 已排入分叉，本轮回复结束后将自动打开新 tab \"$label\"（源 session ${SESSION_ID:-latest}，日志: $log_file）"

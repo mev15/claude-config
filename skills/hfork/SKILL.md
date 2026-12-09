@@ -27,4 +27,4 @@ bash ~/.claude/skills/hfork/scripts/herdr-fork.sh --session '${CLAUDE_SESSION_ID
 - **Codex**：自动读 `$CODEX_THREAD_ID`，后台等本轮进入 `idle` 后新开 tab 运行 `codex fork <id>`（若沙箱拦截访问 `herdr.sock`，请在沙箱外重跑上述同一命令）。
 - **AGY（Antigravity CLI）**：自动读 `$ANTIGRAVITY_CONVERSATION_ID`，后台等本轮进入 `idle` 后新开 tab 运行 `agy --resume <id>` 并自动注入 `/fork`（若沙箱拦截访问 `herdr.sock`，请以 `BypassSandbox: true` 重跑上述同一命令）。
 
-2. 收到 `OK` 后，用**一句话**简短回复即可，**不要再调用任何工具**，立即结束本轮让会话进入 `idle`——后台协程检测到 `idle` 后会自动弹出并聚焦新的分叉 tab（确保新 tab 读到完整闭合的对话记录，不出现 `Interrupted`）。
+2. 收到 `OK` 后，用**一句话**简短回复即可，**不要再调用任何工具**，立即结束本轮让会话进入 `idle`——后台协程检测到源 pane 结束后会自动创建新的分叉 tab（仅当源 pane 当时仍处于焦点时自动切过去，若你已切去其他会话则在后台静默创建、不抢焦点；也可用 `--focus` / `--no-focus` 显式覆盖，确保新 tab 读到完整闭合的对话记录，不出现 `Interrupted`）。
