@@ -323,8 +323,7 @@ if [ "$worker_ready" -ne 1 ]; then
     sleep 0.02
   done
   if [ "$worker_ready" -ne 1 ]; then
-    rm -f "$lock"
-    echo "错误: [$AGENT] 后台分叉 worker 启动失败且无法确认 gate（日志: $log_file）" >&2
+    echo "错误: [$AGENT] 后台分叉 worker 状态未确认（已保留去重锁以防重复建 tab，日志: $log_file）" >&2
     [ -s "$log_file" ] && cat "$log_file" >&2
     exit 1
   fi
