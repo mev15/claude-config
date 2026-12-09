@@ -17,8 +17,12 @@ run_worker() {
 
   if [ -n "$gate" ]; then
     if ! ( set -C; echo "started" > "$gate" ) 2>/dev/null; then
-      echo "[$(date -Is)] worker aborted: parent timed out before startup"
-      rm -f "$gate"
+      if [ -f "$gate" ]; then
+        echo "[$(date -Is)] worker aborted: parent timed out before startup"
+        rm -f "$gate"
+      else
+        echo "[$(date -Is)] worker aborted: failed to claim gate $gate"
+      fi
       exit 0
     fi
   fi
@@ -296,7 +300,7 @@ fi
 
 worker_ready=0
 for _ in $(seq 1 60); do
-  if grep -Fq 'worker start ' "$log_file" 2>/dev/null; then
+  if [ "$(cat "$gate_file" 2>/dev/null || true)" = "started" ]; then
     worker_ready=1
     break
   fi
@@ -309,8 +313,21 @@ if [ "$worker_ready" -ne 1 ]; then
     [ -s "$log_file" ] && cat "$log_file" >&2
     exit 1
   fi
-  # worker 已在超时边界原子占位并进入 run_worker（已完成 setsid 脱离）
-  worker_ready=1
+  # set -C 失败可能是 worker 刚在超时边界占位，也可能是文件系统错误；
+  # 仅当确认本次 gate_file 确实包含 started 时才视作启动成功，否则清理锁并报错。
+  for _ in $(seq 1 10); do
+    if [ "$(cat "$gate_file" 2>/dev/null || true)" = "started" ]; then
+      worker_ready=1
+      break
+    fi
+    sleep 0.02
+  done
+  if [ "$worker_ready" -ne 1 ]; then
+    rm -f "$lock"
+    echo "错误: [$AGENT] 后台分叉 worker 启动失败且无法确认 gate（日志: $log_file）" >&2
+    [ -s "$log_file" ] && cat "$log_file" >&2
+    exit 1
+  fi
 fi
 rm -f "$gate_file"
 
