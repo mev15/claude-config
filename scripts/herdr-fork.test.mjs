@@ -9,16 +9,30 @@ import { fileURLToPath } from 'node:url';
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SCRIPT_PATH = path.join(REPO_ROOT, 'skills', 'hfork', 'scripts', 'herdr-fork.sh');
 
-function createMockBin(tmpDir, { recordFile, waitDelay = '0.25', customSetsid = null }) {
+function createMockBin(tmpDir, { recordFile, parentExitedFile = null, customSetsid = null }) {
   const binDir = path.join(tmpDir, 'bin');
   fs.mkdirSync(binDir, { recursive: true });
+
+  const waitLogic = parentExitedFile
+    ? `
+    waited=0
+    while [ ! -f "${parentExitedFile}" ]; do
+      waited=$((waited + 1))
+      if [ "$waited" -ge 100 ]; then
+        echo '{"error":{"code":"timeout","message":"parent did not exit before agent wait"}}' >&2
+        exit 1
+      fi
+      sleep 0.05
+    done
+`
+    : '    sleep 0.1\n';
 
   const mockHerdr = `#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\\n' "$*" >> "${recordFile}"
 case "\${1:-} \${2:-}" in
   "agent wait")
-    sleep ${waitDelay}
+${waitLogic}
     echo '{"id":"cli:agent:wait","result":{"agent":{"agent_status":"idle"}}}'
     ;;
   "tab create")
@@ -50,10 +64,14 @@ esac
 }
 
 /**
- * Run herdr-fork.sh in its own process group and immediately SIGKILL -pgid on exit,
- * mirroring AGY run_command's process-group teardown behavior.
+ * Run herdr-fork.sh in its own process group and immediately SIGKILL -pgid on
+ * parent `exit` (not `close`, so descendants holding stdio pipes cannot delay
+ * the kill), mirroring AGY run_command's process-group teardown behavior.
+ * If `parentExitedFile` is provided, writes it right after SIGKILL so mock
+ * `herdr agent wait` can prove the parent returned asynchronously before the
+ * worker finished waiting.
  */
-function runWithPgKillOnExit(args, env) {
+function runWithPgKillOnExit(args, env, { parentExitedFile = null, timeoutMs = 10000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn('bash', [SCRIPT_PATH, ...args], {
       env,
@@ -62,16 +80,54 @@ function runWithPgKillOnExit(args, env) {
     });
     let stdout = '';
     let stderr = '';
-    child.stdout.on('data', (d) => { stdout += d.toString(); });
-    child.stderr.on('data', (d) => { stderr += d.toString(); });
-    child.on('error', reject);
-    child.on('close', (code) => {
+    let settled = false;
+    let exitCode = null;
+    let exitSignal = null;
+
+    const killGroup = () => {
       try {
         process.kill(-child.pid, 'SIGKILL');
       } catch (err) {
         if (err.code !== 'ESRCH') throw err;
       }
-      resolve({ code, stdout, stderr });
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      killGroup();
+      reject(new Error(`herdr-fork.sh timed out after ${timeoutMs}ms\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+    }, timeoutMs);
+
+    child.stdout.on('data', (d) => { stdout += d.toString(); });
+    child.stderr.on('data', (d) => { stderr += d.toString(); });
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+
+    child.on('exit', (code, signal) => {
+      exitCode = code;
+      exitSignal = signal;
+      killGroup();
+      if (parentExitedFile) {
+        fs.writeFileSync(parentExitedFile, `${Date.now()}\n`);
+      }
+    });
+
+    child.on('close', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        code: exitCode ?? code,
+        signal: exitSignal ?? signal,
+        stdout,
+        stderr,
+      });
     });
   });
 }
@@ -100,25 +156,26 @@ function makeBaseEnv(binDir, overrides = {}) {
   return { ...clean, ...overrides };
 }
 
-test('agy worker survives immediate SIGKILL -pgid after parent exit and completes full fork', async () => {
+test('agy worker detaches before parent exit, survives immediate SIGKILL -pgid, and completes async fork', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hfork-test-agy-'));
   const recordFile = path.join(tmpDir, 'herdr-calls.log');
+  const parentExitedFile = path.join(tmpDir, 'parent-exited');
   const label = `test-agy-${process.pid}-${Date.now()}`;
   const sessionId = `agy-sess-${process.pid}-${Date.now()}`;
   const logFile = `/tmp/herdr-hfork-agy-${label}.log`;
   const lockFile = `/tmp/herdr-hfork-agy-${sessionId}.lock`;
 
   try {
-    // Seed stale log content to verify synchronous truncation before spawn
     fs.writeFileSync(logFile, '[stale] worker start stale-entry\n');
 
-    const binDir = createMockBin(tmpDir, { recordFile });
+    const binDir = createMockBin(tmpDir, { recordFile, parentExitedFile });
     const res = await runWithPgKillOnExit(
       ['--session', '${CLAUDE_SESSION_ID}', '--label', label],
       makeBaseEnv(binDir, {
         ANTIGRAVITY_CONVERSATION_ID: sessionId,
         ANTIGRAVITY_AGENT: '1',
       }),
+      { parentExitedFile },
     );
 
     assert.equal(res.code, 0, `expected exit 0, got ${res.code}: ${res.stderr}`);
@@ -129,6 +186,7 @@ test('agy worker survives immediate SIGKILL -pgid after parent exit and complete
     assert.match(logContent, new RegExp(`worker start agent=agy session=${sessionId}`));
 
     const calls = fs.readFileSync(recordFile, 'utf8').trim().split('\n');
+    assert.equal(calls.length, 4, `unexpected calls: ${calls.join(' | ')}`);
     assert.equal(calls[0], 'agent wait w9:p1 --until idle --until done --timeout 30000');
     assert.match(calls[1], new RegExp(`^tab create --workspace w9 --cwd .* --label ${label} --focus$`));
     assert.equal(calls[2], `agent start ${label} --kind agy --pane w9:p99 -- --resume ${sessionId}`);
@@ -140,7 +198,7 @@ test('agy worker survives immediate SIGKILL -pgid after parent exit and complete
   }
 });
 
-test('claude and codex workers survive immediate SIGKILL -pgid and run expected commands', async () => {
+test('claude and codex workers survive immediate SIGKILL -pgid and complete async fork', async () => {
   for (const tc of [
     {
       agent: 'claude',
@@ -157,15 +215,17 @@ test('claude and codex workers survive immediate SIGKILL -pgid and run expected 
   ]) {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `hfork-test-${tc.agent}-`));
     const recordFile = path.join(tmpDir, 'herdr-calls.log');
+    const parentExitedFile = path.join(tmpDir, 'parent-exited');
     const label = `test-${tc.agent}-${process.pid}-${Date.now()}`;
     const logFile = `/tmp/herdr-hfork-${tc.agent}-${label}.log`;
     const lockFile = `/tmp/herdr-hfork-${tc.agent}-${tc.sessionId}.lock`;
 
     try {
-      const binDir = createMockBin(tmpDir, { recordFile });
+      const binDir = createMockBin(tmpDir, { recordFile, parentExitedFile });
       const res = await runWithPgKillOnExit(
         ['--label', label],
         makeBaseEnv(binDir, tc.envExtra(tc.sessionId)),
+        { parentExitedFile },
       );
 
       assert.equal(res.code, 0, `[${tc.agent}] expected exit 0: ${res.stderr}`);
@@ -184,9 +244,10 @@ test('claude and codex workers survive immediate SIGKILL -pgid and run expected 
   }
 });
 
-test('fallback setsid without -f support still detaches and survives SIGKILL -pgid', async () => {
+test('fallback setsid without -f support still truncates stale log, detaches, and survives SIGKILL -pgid', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hfork-test-nofork-'));
   const recordFile = path.join(tmpDir, 'herdr-calls.log');
+  const parentExitedFile = path.join(tmpDir, 'parent-exited');
   const label = `test-nofork-${process.pid}-${Date.now()}`;
   const sessionId = `agy-nofork-${process.pid}-${Date.now()}`;
   const logFile = `/tmp/herdr-hfork-agy-${label}.log`;
@@ -198,18 +259,25 @@ if [ "\${1:-}" = "-f" ]; then
   echo "setsid: invalid option -- 'f'" >&2
   exit 1
 fi
+sleep 0.15
 exec "${realSetsid}" "$@"
 `;
 
   try {
-    const binDir = createMockBin(tmpDir, { recordFile, customSetsid: compatSetsid });
+    // Seed stale marker + delay fallback setsid: parent must truncate first and wait for real worker start
+    fs.writeFileSync(logFile, '[stale] worker start stale-fallback\n');
+
+    const binDir = createMockBin(tmpDir, { recordFile, parentExitedFile, customSetsid: compatSetsid });
     const res = await runWithPgKillOnExit(
       ['--label', label],
       makeBaseEnv(binDir, { ANTIGRAVITY_CONVERSATION_ID: sessionId }),
+      { parentExitedFile },
     );
 
     assert.equal(res.code, 0, `expected exit 0: ${res.stderr}`);
-    await waitForFileMatch(logFile, /worker done pane=w9:p99/);
+    const logContent = await waitForFileMatch(logFile, /worker done pane=w9:p99/);
+    assert.doesNotMatch(logContent, /stale-fallback/);
+    assert.match(logContent, new RegExp(`worker start agent=agy session=${sessionId}`));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
     fs.rmSync(logFile, { force: true });
@@ -217,7 +285,7 @@ exec "${realSetsid}" "$@"
   }
 });
 
-test('worker startup failure returns non-zero and clears dedup lock', async () => {
+test('stale log marker does not mask worker startup failure and dedup lock is cleared', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hfork-test-fail-'));
   const recordFile = path.join(tmpDir, 'herdr-calls.log');
   const label = `test-fail-${process.pid}-${Date.now()}`;
@@ -234,6 +302,10 @@ exit 0
 `;
 
   try {
+    // Pre-seed stale 'worker start ' marker: without synchronous truncation before spawn,
+    // readiness polling would falsely succeed even though the new worker never started.
+    fs.writeFileSync(logFile, '[stale] worker start should-be-truncated\n');
+
     const binDir = createMockBin(tmpDir, { recordFile, customSetsid: brokenSetsid });
     const res = await runWithPgKillOnExit(
       ['--label', label],
@@ -243,6 +315,7 @@ exit 0
     assert.notEqual(res.code, 0, 'expected non-zero exit when worker fails to start');
     assert.match(res.stderr, /启动超时/);
     assert.match(res.stderr, /simulated setsid failure/);
+    assert.doesNotMatch(res.stderr, /should-be-truncated/);
     assert.equal(fs.existsSync(lockFile), false, 'lock file should be removed on startup failure');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
