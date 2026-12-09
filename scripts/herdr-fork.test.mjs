@@ -27,6 +27,15 @@ function createMockBin(tmpDir, { recordFile, parentExitedFile = null, customSets
 `
     : '    sleep 0.1\n';
 
+  const tabCreateCheck = parentExitedFile
+    ? `
+    if [ ! -f "${parentExitedFile}" ]; then
+      echo '{"error":{"code":"sync_violation","message":"tab create ran before parent exited"}}' >&2
+      exit 1
+    fi
+`
+    : '';
+
   const mockHerdr = `#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\\n' "$*" >> "${recordFile}"
@@ -36,6 +45,7 @@ ${waitLogic}
     echo '{"id":"cli:agent:wait","result":{"agent":{"agent_status":"idle"}}}'
     ;;
   "tab create")
+${tabCreateCheck}
     echo '{"id":"cli:tab:create","result":{"root_pane":{"pane_id":"w9:p99"}}}'
     ;;
   "agent start")
@@ -113,7 +123,7 @@ function runWithPgKillOnExit(args, env, { parentExitedFile = null, timeoutMs = 1
       exitCode = code;
       exitSignal = signal;
       killGroup();
-      if (parentExitedFile) {
+      if (!settled && parentExitedFile) {
         fs.writeFileSync(parentExitedFile, `${Date.now()}\n`);
       }
     });
@@ -182,6 +192,8 @@ test('agy worker detaches before parent exit, survives immediate SIGKILL -pgid, 
     assert.match(res.stdout, /OK \[agy\]:/);
 
     const logContent = await waitForFileMatch(logFile, /worker done pane=w9:p99/);
+    assert.equal(fs.existsSync(parentExitedFile), true, 'parentExitedFile should be written on parent exit');
+    assert.doesNotMatch(logContent, /warn: wait idle\/done timed out or failed/);
     assert.doesNotMatch(logContent, /stale-entry/);
     assert.match(logContent, new RegExp(`worker start agent=agy session=${sessionId}`));
 
@@ -231,7 +243,9 @@ test('claude and codex workers survive immediate SIGKILL -pgid and complete asyn
       assert.equal(res.code, 0, `[${tc.agent}] expected exit 0: ${res.stderr}`);
       assert.match(res.stdout, new RegExp(`OK \\[${tc.agent}\\]:`));
 
-      await waitForFileMatch(logFile, /worker done pane=w9:p99/);
+      const logContent = await waitForFileMatch(logFile, /worker done pane=w9:p99/);
+      assert.equal(fs.existsSync(parentExitedFile), true, `[${tc.agent}] parentExitedFile should exist`);
+      assert.doesNotMatch(logContent, /warn: wait idle\/done timed out or failed/);
       const calls = fs.readFileSync(recordFile, 'utf8').trim().split('\n');
       assert.equal(calls.length, 3, `[${tc.agent}] unexpected calls: ${calls.join(' | ')}`);
       assert.equal(calls[0], 'agent wait w9:p1 --until idle --until done --timeout 30000');
@@ -276,6 +290,8 @@ exec "${realSetsid}" "$@"
 
     assert.equal(res.code, 0, `expected exit 0: ${res.stderr}`);
     const logContent = await waitForFileMatch(logFile, /worker done pane=w9:p99/);
+    assert.equal(fs.existsSync(parentExitedFile), true, 'parentExitedFile should exist in fallback path');
+    assert.doesNotMatch(logContent, /warn: wait idle\/done timed out or failed/);
     assert.doesNotMatch(logContent, /stale-fallback/);
     assert.match(logContent, new RegExp(`worker start agent=agy session=${sessionId}`));
   } finally {
