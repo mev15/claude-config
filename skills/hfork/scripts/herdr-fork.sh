@@ -18,9 +18,9 @@ run_worker() {
   echo "[$(date -Is)] worker start agent=$agent session=${session_id:-<last>} workspace=$workspace cwd=$cwd label=$label src_pane=${src_pane:-<none>} wait_idle=$wait_idle"
 
   if [ "$wait_idle" = "1" ] && [ -n "$src_pane" ]; then
-    echo "[$(date -Is)] waiting for source pane $src_pane to become idle..."
-    if ! herdr agent wait "$src_pane" --until idle --timeout 30000; then
-      echo "[$(date -Is)] warn: wait idle timed out or failed, proceeding anyway"
+    echo "[$(date -Is)] waiting for source pane $src_pane to become idle/done..."
+    if ! herdr agent wait "$src_pane" --until idle --until done --timeout 30000; then
+      echo "[$(date -Is)] warn: wait idle/done timed out or failed, proceeding anyway"
     fi
     # 留出 transcript / SQLite / LS 落盘缓冲，防止读到未闭合的 tool_use
     sleep 0.6
@@ -267,11 +267,34 @@ if [ "$SYNC_MODE" -eq 1 ]; then
 fi
 
 # 脱离当前进程组启动后台协程：先让本工具立刻返回、源会话收尾落盘进入 idle，再拉起新 tab
+# 先同步清空日志，并在父进程退出前等待 worker 写入首行启动日志，确认子进程已通过 setsid 切入独立 PGID/SID，
+# 避免像 AGY run_command 这样在主命令退出瞬间 SIGKILL 原进程组时误杀尚未完成 setsid 的后台 worker。
+: > "$log_file"
 if command -v setsid >/dev/null 2>&1; then
-  setsid bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 </dev/null >"$log_file" 2>&1 &
+  if setsid -f true </dev/null >/dev/null 2>&1; then
+    setsid -f bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 </dev/null >>"$log_file" 2>&1
+  else
+    setsid bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 </dev/null >>"$log_file" 2>&1 &
+    disown 2>/dev/null || true
+  fi
 else
-  nohup bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 </dev/null >"$log_file" 2>&1 &
+  nohup bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 </dev/null >>"$log_file" 2>&1 &
+  disown 2>/dev/null || true
 fi
-disown 2>/dev/null || true
+
+worker_ready=0
+for _ in $(seq 1 60); do
+  if grep -Fq 'worker start ' "$log_file" 2>/dev/null; then
+    worker_ready=1
+    break
+  fi
+  sleep 0.05
+done
+if [ "$worker_ready" -ne 1 ]; then
+  rm -f "$lock"
+  echo "错误: [$AGENT] 后台分叉 worker 启动超时（日志: $log_file）" >&2
+  [ -s "$log_file" ] && cat "$log_file" >&2
+  exit 1
+fi
 
 echo "OK [$AGENT]: 已排入分叉，本轮回复结束后将自动打开新 tab \"$label\"（源 session ${SESSION_ID:-latest}，日志: $log_file）"
