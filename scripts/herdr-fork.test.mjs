@@ -11,7 +11,13 @@ const SCRIPT_PATH = path.join(REPO_ROOT, 'skills', 'hfork', 'scripts', 'herdr-fo
 
 function createMockBin(
   tmpDir,
-  { recordFile, parentExitedFile = null, customSetsid = null, srcFocused = true },
+  {
+    recordFile,
+    parentExitedFile = null,
+    waitDoneFile = null,
+    customSetsid = null,
+    srcFocused = true,
+  },
 ) {
   const binDir = path.join(tmpDir, 'bin');
   fs.mkdirSync(binDir, { recursive: true });
@@ -30,6 +36,8 @@ function createMockBin(
 `
     : '    sleep 0.1\n';
 
+  const markWaitDone = waitDoneFile ? `    printf '%s\\n' "done" > "${waitDoneFile}"\n` : '';
+
   const tabCreateCheck = parentExitedFile
     ? `
     if [ ! -f "${parentExitedFile}" ]; then
@@ -39,19 +47,36 @@ function createMockBin(
 `
     : '';
 
-  const paneCurrentLogic =
-    srcFocused === 'error'
-      ? `    echo '{"error":{"code":"pane_not_found","message":"pane not found"}}' >&2
-    exit 1`
-      : `    echo '{"id":"cli:pane:current","result":{"pane":{"pane_id":"w9:p1","focused":${srcFocused ? 'true' : 'false'}}}}'`;
+  let paneCurrentLogic;
+  if (srcFocused === 'error') {
+    paneCurrentLogic = `    echo '{"error":{"code":"pane_not_found","message":"pane not found"}}' >&2
+    exit 1`;
+  } else if (srcFocused === 'stdout-true-exit-1') {
+    paneCurrentLogic = `    echo '{"id":"cli:pane:current","result":{"pane":{"pane_id":"w9:p1","focused":true}}}'
+    exit 1`;
+  } else if (srcFocused === 'focus-lost-during-wait') {
+    paneCurrentLogic = `    if [ -n "${waitDoneFile ?? ''}" ] && [ -f "${waitDoneFile ?? ''}" ]; then
+      echo '{"id":"cli:pane:current","result":{"pane":{"pane_id":"w9:p1","focused":false}}}'
+    else
+      echo '{"id":"cli:pane:current","result":{"pane":{"pane_id":"w9:p1","focused":true}}}'
+    fi`;
+  } else {
+    const waitGate = waitDoneFile
+      ? `    if [ ! -f "${waitDoneFile}" ]; then
+      echo '{"error":{"code":"order_violation","message":"pane current ran before agent wait completed"}}' >&2
+      exit 1
+    fi
+`
+      : '';
+    paneCurrentLogic = `${waitGate}    echo '{"id":"cli:pane:current","result":{"pane":{"pane_id":"w9:p1","focused":${srcFocused ? 'true' : 'false'}}}}'`;
+  }
 
   const mockHerdr = `#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\\n' "$*" >> "${recordFile}"
 case "\${1:-} \${2:-}" in
   "agent wait")
-${waitLogic}
-    echo '{"id":"cli:agent:wait","result":{"agent":{"agent_status":"idle"}}}'
+${waitLogic}${markWaitDone}    echo '{"id":"cli:agent:wait","result":{"agent":{"agent_status":"idle"}}}'
     ;;
   "pane current")
 ${paneCurrentLogic}
@@ -188,10 +213,15 @@ function cleanupGateFiles(logFile) {
   }
 }
 
+function extractPaneCurrentCalls(calls) {
+  return calls.filter((c) => c === 'pane current' || c.startsWith('pane current '));
+}
+
 test('agy worker detaches before parent exit, survives immediate SIGKILL -pgid, and completes async fork', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hfork-test-agy-'));
   const recordFile = path.join(tmpDir, 'herdr-calls.log');
   const parentExitedFile = path.join(tmpDir, 'parent-exited');
+  const waitDoneFile = path.join(tmpDir, 'wait-done');
   const label = `test-agy-${process.pid}-${Date.now()}`;
   const sessionId = `agy-sess-${process.pid}-${Date.now()}`;
   const logFile = `/tmp/herdr-hfork-agy-${label}.log`;
@@ -200,7 +230,7 @@ test('agy worker detaches before parent exit, survives immediate SIGKILL -pgid, 
   try {
     fs.writeFileSync(logFile, '[stale] worker start stale-entry\n');
 
-    const binDir = createMockBin(tmpDir, { recordFile, parentExitedFile, srcFocused: true });
+    const binDir = createMockBin(tmpDir, { recordFile, parentExitedFile, waitDoneFile, srcFocused: true });
     const res = await runWithPgKillOnExit(
       ['--session', '${CLAUDE_SESSION_ID}', '--label', label],
       makeBaseEnv(binDir, {
@@ -215,6 +245,7 @@ test('agy worker detaches before parent exit, survives immediate SIGKILL -pgid, 
 
     const logContent = await waitForFileMatch(logFile, /worker done pane=w9:p99/);
     assert.equal(fs.existsSync(parentExitedFile), true, 'parentExitedFile should be written on parent exit');
+    assert.equal(fs.existsSync(waitDoneFile), true, 'agent wait should finish before pane current');
     assert.doesNotMatch(logContent, /warn: wait idle\/done timed out or failed/);
     assert.doesNotMatch(logContent, /stale-entry/);
     assert.match(logContent, new RegExp(`worker start agent=agy session=${sessionId}`));
@@ -252,12 +283,13 @@ test('claude and codex workers survive immediate SIGKILL -pgid and complete asyn
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `hfork-test-${tc.agent}-`));
     const recordFile = path.join(tmpDir, 'herdr-calls.log');
     const parentExitedFile = path.join(tmpDir, 'parent-exited');
+    const waitDoneFile = path.join(tmpDir, 'wait-done');
     const label = `test-${tc.agent}-${process.pid}-${Date.now()}`;
     const logFile = `/tmp/herdr-hfork-${tc.agent}-${label}.log`;
     const lockFile = `/tmp/herdr-hfork-${tc.agent}-${tc.sessionId}.lock`;
 
     try {
-      const binDir = createMockBin(tmpDir, { recordFile, parentExitedFile, srcFocused: true });
+      const binDir = createMockBin(tmpDir, { recordFile, parentExitedFile, waitDoneFile, srcFocused: true });
       const res = await runWithPgKillOnExit(
         ['--label', label],
         makeBaseEnv(binDir, tc.envExtra(tc.sessionId)),
@@ -269,6 +301,7 @@ test('claude and codex workers survive immediate SIGKILL -pgid and complete asyn
 
       const logContent = await waitForFileMatch(logFile, /worker done pane=w9:p99/);
       assert.equal(fs.existsSync(parentExitedFile), true, `[${tc.agent}] parentExitedFile should exist`);
+      assert.equal(fs.existsSync(waitDoneFile), true, `[${tc.agent}] waitDoneFile should exist`);
       assert.doesNotMatch(logContent, /warn: wait idle\/done timed out or failed/);
       const calls = fs.readFileSync(recordFile, 'utf8').trim().split('\n');
       assert.equal(calls.length, 4, `[${tc.agent}] unexpected calls: ${calls.join(' | ')}`);
@@ -296,10 +329,26 @@ test('focus policy avoids stealing focus when source pane is unfocused and honor
       expectedFlag: '--no-focus',
     },
     {
+      name: 'auto-focus-lost-during-wait',
+      extraArgs: [],
+      envOverrides: {},
+      srcFocused: 'focus-lost-during-wait',
+      expectPaneQuery: true,
+      expectedFlag: '--no-focus',
+    },
+    {
       name: 'auto-pane-query-error',
       extraArgs: [],
       envOverrides: {},
       srcFocused: 'error',
+      expectPaneQuery: true,
+      expectedFlag: '--no-focus',
+    },
+    {
+      name: 'auto-pane-query-stdout-true-exit-1',
+      extraArgs: [],
+      envOverrides: {},
+      srcFocused: 'stdout-true-exit-1',
       expectPaneQuery: true,
       expectedFlag: '--no-focus',
     },
@@ -327,36 +376,61 @@ test('focus policy avoids stealing focus when source pane is unfocused and honor
       expectPaneQuery: false,
       expectedFlag: '--focus',
     },
+    {
+      name: 'sync-explicit-no-focus',
+      extraArgs: ['--sync', '--no-focus'],
+      envOverrides: {},
+      srcFocused: true,
+      expectPaneQuery: false,
+      expectedFlag: '--no-focus',
+      sync: true,
+    },
   ];
 
   for (const tc of cases) {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `hfork-test-${tc.name}-`));
     const recordFile = path.join(tmpDir, 'herdr-calls.log');
     const parentExitedFile = path.join(tmpDir, 'parent-exited');
+    const waitDoneFile = path.join(tmpDir, 'wait-done');
     const label = `test-${tc.name}-${process.pid}-${Date.now()}`;
     const sessionId = `claude-${tc.name}-${process.pid}-${Date.now()}`;
     const logFile = `/tmp/herdr-hfork-claude-${label}.log`;
     const lockFile = `/tmp/herdr-hfork-claude-${sessionId}.lock`;
+    const hasSrcWait = !tc.sync && tc.envOverrides.HERDR_PANE_ID !== '';
 
     try {
       const binDir = createMockBin(tmpDir, {
         recordFile,
-        parentExitedFile: tc.envOverrides.HERDR_PANE_ID === '' ? null : parentExitedFile,
+        parentExitedFile: hasSrcWait ? parentExitedFile : null,
+        waitDoneFile: hasSrcWait ? waitDoneFile : null,
         srcFocused: tc.srcFocused,
       });
       const res = await runWithPgKillOnExit(
         ['--label', label, ...tc.extraArgs],
         makeBaseEnv(binDir, { CLAUDE_CODE_SESSION_ID: sessionId, ...tc.envOverrides }),
-        { parentExitedFile: tc.envOverrides.HERDR_PANE_ID === '' ? null : parentExitedFile },
+        { parentExitedFile: hasSrcWait ? parentExitedFile : null },
       );
 
       assert.equal(res.code, 0, `[${tc.name}] expected exit 0: ${res.stderr}`);
-      const logContent = await waitForFileMatch(logFile, /worker done pane=w9:p99/);
-      assert.match(logContent, new RegExp(`created tab label=${label} pane=w9:p99 focus=${tc.expectedFlag}`));
+      if (tc.sync) {
+        assert.match(res.stdout, new RegExp(`created tab label=${label} pane=w9:p99 focus=${tc.expectedFlag}`));
+      } else {
+        const logContent = await waitForFileMatch(logFile, /worker done pane=w9:p99/);
+        assert.match(logContent, new RegExp(`created tab label=${label} pane=w9:p99 focus=${tc.expectedFlag}`));
+        if (hasSrcWait) {
+          assert.equal(fs.existsSync(waitDoneFile), true, `[${tc.name}] waitDoneFile should exist`);
+          assert.doesNotMatch(logContent, /warn: wait idle\/done timed out or failed/);
+        }
+      }
 
       const calls = fs.readFileSync(recordFile, 'utf8').trim().split('\n');
-      const hasPaneQuery = calls.some((c) => c === 'pane current --pane w9:p1');
-      assert.equal(hasPaneQuery, tc.expectPaneQuery, `[${tc.name}] pane query mismatch: ${calls.join(' | ')}`);
+      const paneQueries = extractPaneCurrentCalls(calls);
+      if (tc.expectPaneQuery) {
+        assert.deepEqual(paneQueries, ['pane current --pane w9:p1'], `[${tc.name}] unexpected pane queries: ${calls.join(' | ')}`);
+      } else {
+        assert.deepEqual(paneQueries, [], `[${tc.name}] expected no pane current calls: ${calls.join(' | ')}`);
+      }
+
       const tabCreateCall = calls.find((c) => c.startsWith('tab create '));
       assert.ok(tabCreateCall, `[${tc.name}] missing tab create call`);
       assert.match(
@@ -368,8 +442,10 @@ test('focus policy avoids stealing focus when source pane is unfocused and honor
         const waitIdx = calls.findIndex((c) => c.startsWith('agent wait '));
         const queryIdx = calls.findIndex((c) => c === 'pane current --pane w9:p1');
         const createIdx = calls.findIndex((c) => c.startsWith('tab create '));
-        assert.ok(waitIdx >= 0 && waitIdx < queryIdx && queryIdx < createIdx,
-          `[${tc.name}] pane current must run after agent wait and before tab create: ${calls.join(' | ')}`);
+        assert.ok(
+          waitIdx >= 0 && waitIdx < queryIdx && queryIdx < createIdx,
+          `[${tc.name}] pane current must run after agent wait and before tab create: ${calls.join(' | ')}`,
+        );
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -380,10 +456,11 @@ test('focus policy avoids stealing focus when source pane is unfocused and honor
   }
 });
 
-test('fallback setsid without -f support still truncates stale log, detaches, and survives SIGKILL -pgid', async () => {
+test('fallback setsid without -f support preserves focus override, truncates stale log, and survives SIGKILL -pgid', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hfork-test-nofork-'));
   const recordFile = path.join(tmpDir, 'herdr-calls.log');
   const parentExitedFile = path.join(tmpDir, 'parent-exited');
+  const waitDoneFile = path.join(tmpDir, 'wait-done');
   const label = `test-nofork-${process.pid}-${Date.now()}`;
   const sessionId = `agy-nofork-${process.pid}-${Date.now()}`;
   const logFile = `/tmp/herdr-hfork-agy-${label}.log`;
@@ -400,12 +477,19 @@ exec "${realSetsid}" "$@"
 `;
 
   try {
-    // Seed stale marker + delay fallback setsid: parent must truncate first and wait for real worker start
+    // Seed stale marker + delay fallback setsid: parent must truncate first, wait for real worker start,
+    // and forward --no-focus so even a focused source pane does not trigger pane current or --focus.
     fs.writeFileSync(logFile, '[stale] worker start stale-fallback\n');
 
-    const binDir = createMockBin(tmpDir, { recordFile, parentExitedFile, customSetsid: compatSetsid });
+    const binDir = createMockBin(tmpDir, {
+      recordFile,
+      parentExitedFile,
+      waitDoneFile,
+      customSetsid: compatSetsid,
+      srcFocused: true,
+    });
     const res = await runWithPgKillOnExit(
-      ['--label', label],
+      ['--label', label, '--no-focus'],
       makeBaseEnv(binDir, { ANTIGRAVITY_CONVERSATION_ID: sessionId }),
       { parentExitedFile },
     );
@@ -413,9 +497,15 @@ exec "${realSetsid}" "$@"
     assert.equal(res.code, 0, `expected exit 0: ${res.stderr}`);
     const logContent = await waitForFileMatch(logFile, /worker done pane=w9:p99/);
     assert.equal(fs.existsSync(parentExitedFile), true, 'parentExitedFile should exist in fallback path');
+    assert.equal(fs.existsSync(waitDoneFile), true, 'waitDoneFile should exist in fallback path');
     assert.doesNotMatch(logContent, /warn: wait idle\/done timed out or failed/);
     assert.doesNotMatch(logContent, /stale-fallback/);
     assert.match(logContent, new RegExp(`worker start agent=agy session=${sessionId}`));
+
+    const calls = fs.readFileSync(recordFile, 'utf8').trim().split('\n');
+    assert.deepEqual(extractPaneCurrentCalls(calls), [], `expected no pane current calls: ${calls.join(' | ')}`);
+    const tabCreateCall = calls.find((c) => c.startsWith('tab create '));
+    assert.match(tabCreateCall, new RegExp(`^tab create --workspace w9 --cwd .* --label ${label} --no-focus$`));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
     fs.rmSync(logFile, { force: true });
