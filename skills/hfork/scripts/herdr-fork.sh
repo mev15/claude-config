@@ -13,7 +13,7 @@ notify_err() {
 }
 
 run_worker() {
-  local agent="$1" session_id="$2" workspace="$3" cwd="$4" label="$5" src_pane="$6" wait_idle="$7" gate="${8:-}"
+  local agent="$1" session_id="$2" workspace="$3" cwd="$4" label="$5" src_pane="$6" wait_idle="$7" gate="${8:-}" focus_mode="${9:-auto}"
 
   if [ -n "$gate" ]; then
     if ! ( set -C; echo "started" > "$gate" ) 2>/dev/null; then
@@ -38,8 +38,31 @@ run_worker() {
     sleep 0.6
   fi
 
+  local focus_flag="--no-focus"
+  case "$focus_mode" in
+    focus)
+      focus_flag="--focus"
+      ;;
+    no-focus)
+      focus_flag="--no-focus"
+      ;;
+    auto)
+      if [ -n "$src_pane" ]; then
+        local src_focused=""
+        src_focused=$(herdr pane current --pane "$src_pane" 2>/dev/null | jq -r '.result.pane.focused // false' 2>/dev/null || true)
+        if [ "$src_focused" = "true" ]; then
+          focus_flag="--focus"
+        fi
+      fi
+      ;;
+    *)
+      notify_err "hfork 失败 [$agent]" "不支持的 focus 模式: $focus_mode"
+      exit 1
+      ;;
+  esac
+
   local out pane_id
-  if ! out=$(herdr tab create --workspace "$workspace" --cwd "$cwd" --label "$label" --focus 2>&1); then
+  if ! out=$(herdr tab create --workspace "$workspace" --cwd "$cwd" --label "$label" "$focus_flag" 2>&1); then
     notify_err "hfork 失败 [$agent]" "创建 tab 失败: $out"
     exit 1
   fi
@@ -48,7 +71,7 @@ run_worker() {
     notify_err "hfork 失败 [$agent]" "解析新 pane_id 失败: $out"
     exit 1
   fi
-  echo "[$(date -Is)] created tab label=$label pane=$pane_id"
+  echo "[$(date -Is)] created tab label=$label pane=$pane_id focus=$focus_flag"
 
   local start_args=()
   case "$agent" in
@@ -116,6 +139,7 @@ fi
 ARG_SESSION=""
 ARG_AGENT=""
 ARG_LABEL=""
+FOCUS_MODE="auto"
 DRY_RUN=0
 SYNC_MODE=0
 
@@ -145,6 +169,14 @@ while [ $# -gt 0 ]; do
       ARG_LABEL="${1#*=}"
       shift
       ;;
+    --focus)
+      FOCUS_MODE="focus"
+      shift
+      ;;
+    --no-focus)
+      FOCUS_MODE="no-focus"
+      shift
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
@@ -154,7 +186,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      echo "用法: herdr-fork.sh [--session <id>] [--agent claude|codex|agy] [--label <name>] [--sync] [--dry-run]"
+      echo "用法: herdr-fork.sh [--session <id>] [--agent claude|codex|agy] [--label <name>] [--focus|--no-focus] [--sync] [--dry-run]"
       exit 0
       ;;
     *)
@@ -239,7 +271,7 @@ label="${ARG_LABEL:-fork-$(date +%H%M%S)}"
 if [ "$DRY_RUN" -eq 1 ]; then
   mode="async(wait-idle)"
   [ "$SYNC_MODE" -eq 1 ] && mode="sync"
-  echo "DRY_RUN mode=$mode agent=$AGENT session_id=${SESSION_ID:-<--last>} label=$label cwd=$PWD workspace=${HERDR_WORKSPACE_ID:-<unset>} pane=${HERDR_PANE_ID:-<unset>}"
+  echo "DRY_RUN mode=$mode focus=$FOCUS_MODE agent=$AGENT session_id=${SESSION_ID:-<--last>} label=$label cwd=$PWD workspace=${HERDR_WORKSPACE_ID:-<unset>} pane=${HERDR_PANE_ID:-<unset>}"
   case "$AGENT" in
     claude) echo "CMD: herdr agent start $label --kind claude --pane <pane_id> -- --resume $SESSION_ID --fork-session" ;;
     codex)
@@ -273,7 +305,7 @@ src_pane="${HERDR_PANE_ID:-}"
 log_file="/tmp/herdr-hfork-${AGENT}-${label}.log"
 
 if [ "$SYNC_MODE" -eq 1 ]; then
-  run_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 0
+  run_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 0 "" "$FOCUS_MODE"
   echo "OK [$AGENT]: 新 tab \"$label\" 已启动分叉会话，源 session ${SESSION_ID:-latest}"
   exit 0
 fi
@@ -288,13 +320,13 @@ gate_file="${log_file}.$$.gate"
 rm -f "$gate_file"
 if command -v setsid >/dev/null 2>&1; then
   if setsid -f true </dev/null >/dev/null 2>&1; then
-    setsid -f bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 "$gate_file" </dev/null >>"$log_file" 2>&1
+    setsid -f bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 "$gate_file" "$FOCUS_MODE" </dev/null >>"$log_file" 2>&1
   else
-    setsid bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 "$gate_file" </dev/null >>"$log_file" 2>&1 &
+    setsid bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 "$gate_file" "$FOCUS_MODE" </dev/null >>"$log_file" 2>&1 &
     disown 2>/dev/null || true
   fi
 else
-  nohup bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 "$gate_file" </dev/null >>"$log_file" 2>&1 &
+  nohup bash "$SELF_PATH" --_worker "$AGENT" "$SESSION_ID" "$HERDR_WORKSPACE_ID" "$PWD" "$label" "$src_pane" 1 "$gate_file" "$FOCUS_MODE" </dev/null >>"$log_file" 2>&1 &
   disown 2>/dev/null || true
 fi
 

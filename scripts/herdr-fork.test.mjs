@@ -9,7 +9,10 @@ import { fileURLToPath } from 'node:url';
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SCRIPT_PATH = path.join(REPO_ROOT, 'skills', 'hfork', 'scripts', 'herdr-fork.sh');
 
-function createMockBin(tmpDir, { recordFile, parentExitedFile = null, customSetsid = null }) {
+function createMockBin(
+  tmpDir,
+  { recordFile, parentExitedFile = null, customSetsid = null, srcFocused = true },
+) {
   const binDir = path.join(tmpDir, 'bin');
   fs.mkdirSync(binDir, { recursive: true });
 
@@ -36,6 +39,12 @@ function createMockBin(tmpDir, { recordFile, parentExitedFile = null, customSets
 `
     : '';
 
+  const paneCurrentLogic =
+    srcFocused === 'error'
+      ? `    echo '{"error":{"code":"pane_not_found","message":"pane not found"}}' >&2
+    exit 1`
+      : `    echo '{"id":"cli:pane:current","result":{"pane":{"pane_id":"w9:p1","focused":${srcFocused ? 'true' : 'false'}}}}'`;
+
   const mockHerdr = `#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\\n' "$*" >> "${recordFile}"
@@ -43,6 +52,9 @@ case "\${1:-} \${2:-}" in
   "agent wait")
 ${waitLogic}
     echo '{"id":"cli:agent:wait","result":{"agent":{"agent_status":"idle"}}}'
+    ;;
+  "pane current")
+${paneCurrentLogic}
     ;;
   "tab create")
 ${tabCreateCheck}
@@ -166,6 +178,16 @@ function makeBaseEnv(binDir, overrides = {}) {
   return { ...clean, ...overrides };
 }
 
+function cleanupGateFiles(logFile) {
+  const dir = path.dirname(logFile);
+  const prefix = `${path.basename(logFile)}.`;
+  for (const name of fs.readdirSync(dir)) {
+    if (name.startsWith(prefix) && name.endsWith('.gate')) {
+      fs.rmSync(path.join(dir, name), { force: true });
+    }
+  }
+}
+
 test('agy worker detaches before parent exit, survives immediate SIGKILL -pgid, and completes async fork', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hfork-test-agy-'));
   const recordFile = path.join(tmpDir, 'herdr-calls.log');
@@ -178,7 +200,7 @@ test('agy worker detaches before parent exit, survives immediate SIGKILL -pgid, 
   try {
     fs.writeFileSync(logFile, '[stale] worker start stale-entry\n');
 
-    const binDir = createMockBin(tmpDir, { recordFile, parentExitedFile });
+    const binDir = createMockBin(tmpDir, { recordFile, parentExitedFile, srcFocused: true });
     const res = await runWithPgKillOnExit(
       ['--session', '${CLAUDE_SESSION_ID}', '--label', label],
       makeBaseEnv(binDir, {
@@ -198,15 +220,17 @@ test('agy worker detaches before parent exit, survives immediate SIGKILL -pgid, 
     assert.match(logContent, new RegExp(`worker start agent=agy session=${sessionId}`));
 
     const calls = fs.readFileSync(recordFile, 'utf8').trim().split('\n');
-    assert.equal(calls.length, 4, `unexpected calls: ${calls.join(' | ')}`);
+    assert.equal(calls.length, 5, `unexpected calls: ${calls.join(' | ')}`);
     assert.equal(calls[0], 'agent wait w9:p1 --until idle --until done --timeout 30000');
-    assert.match(calls[1], new RegExp(`^tab create --workspace w9 --cwd .* --label ${label} --focus$`));
-    assert.equal(calls[2], `agent start ${label} --kind agy --pane w9:p99 -- --resume ${sessionId}`);
-    assert.equal(calls[3], 'agent prompt w9:p99 /fork');
+    assert.equal(calls[1], 'pane current --pane w9:p1');
+    assert.match(calls[2], new RegExp(`^tab create --workspace w9 --cwd .* --label ${label} --focus$`));
+    assert.equal(calls[3], `agent start ${label} --kind agy --pane w9:p99 -- --resume ${sessionId}`);
+    assert.equal(calls[4], 'agent prompt w9:p99 /fork');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
     fs.rmSync(logFile, { force: true });
     fs.rmSync(lockFile, { force: true });
+    cleanupGateFiles(logFile);
   }
 });
 
@@ -233,7 +257,7 @@ test('claude and codex workers survive immediate SIGKILL -pgid and complete asyn
     const lockFile = `/tmp/herdr-hfork-${tc.agent}-${tc.sessionId}.lock`;
 
     try {
-      const binDir = createMockBin(tmpDir, { recordFile, parentExitedFile });
+      const binDir = createMockBin(tmpDir, { recordFile, parentExitedFile, srcFocused: true });
       const res = await runWithPgKillOnExit(
         ['--label', label],
         makeBaseEnv(binDir, tc.envExtra(tc.sessionId)),
@@ -247,13 +271,111 @@ test('claude and codex workers survive immediate SIGKILL -pgid and complete asyn
       assert.equal(fs.existsSync(parentExitedFile), true, `[${tc.agent}] parentExitedFile should exist`);
       assert.doesNotMatch(logContent, /warn: wait idle\/done timed out or failed/);
       const calls = fs.readFileSync(recordFile, 'utf8').trim().split('\n');
-      assert.equal(calls.length, 3, `[${tc.agent}] unexpected calls: ${calls.join(' | ')}`);
+      assert.equal(calls.length, 4, `[${tc.agent}] unexpected calls: ${calls.join(' | ')}`);
       assert.equal(calls[0], 'agent wait w9:p1 --until idle --until done --timeout 30000');
-      assert.equal(calls[2], tc.expectedStart(label, tc.sessionId));
+      assert.equal(calls[1], 'pane current --pane w9:p1');
+      assert.match(calls[2], new RegExp(`^tab create --workspace w9 --cwd .* --label ${label} --focus$`));
+      assert.equal(calls[3], tc.expectedStart(label, tc.sessionId));
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
       fs.rmSync(logFile, { force: true });
       fs.rmSync(lockFile, { force: true });
+      cleanupGateFiles(logFile);
+    }
+  }
+});
+
+test('focus policy avoids stealing focus when source pane is unfocused and honors explicit overrides', async () => {
+  const cases = [
+    {
+      name: 'auto-unfocused',
+      extraArgs: [],
+      envOverrides: {},
+      srcFocused: false,
+      expectPaneQuery: true,
+      expectedFlag: '--no-focus',
+    },
+    {
+      name: 'auto-pane-query-error',
+      extraArgs: [],
+      envOverrides: {},
+      srcFocused: 'error',
+      expectPaneQuery: true,
+      expectedFlag: '--no-focus',
+    },
+    {
+      name: 'auto-no-src-pane',
+      extraArgs: [],
+      envOverrides: { HERDR_PANE_ID: '' },
+      srcFocused: true,
+      expectPaneQuery: false,
+      expectedFlag: '--no-focus',
+    },
+    {
+      name: 'explicit-no-focus',
+      extraArgs: ['--no-focus'],
+      envOverrides: {},
+      srcFocused: true,
+      expectPaneQuery: false,
+      expectedFlag: '--no-focus',
+    },
+    {
+      name: 'explicit-focus',
+      extraArgs: ['--focus'],
+      envOverrides: {},
+      srcFocused: false,
+      expectPaneQuery: false,
+      expectedFlag: '--focus',
+    },
+  ];
+
+  for (const tc of cases) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `hfork-test-${tc.name}-`));
+    const recordFile = path.join(tmpDir, 'herdr-calls.log');
+    const parentExitedFile = path.join(tmpDir, 'parent-exited');
+    const label = `test-${tc.name}-${process.pid}-${Date.now()}`;
+    const sessionId = `claude-${tc.name}-${process.pid}-${Date.now()}`;
+    const logFile = `/tmp/herdr-hfork-claude-${label}.log`;
+    const lockFile = `/tmp/herdr-hfork-claude-${sessionId}.lock`;
+
+    try {
+      const binDir = createMockBin(tmpDir, {
+        recordFile,
+        parentExitedFile: tc.envOverrides.HERDR_PANE_ID === '' ? null : parentExitedFile,
+        srcFocused: tc.srcFocused,
+      });
+      const res = await runWithPgKillOnExit(
+        ['--label', label, ...tc.extraArgs],
+        makeBaseEnv(binDir, { CLAUDE_CODE_SESSION_ID: sessionId, ...tc.envOverrides }),
+        { parentExitedFile: tc.envOverrides.HERDR_PANE_ID === '' ? null : parentExitedFile },
+      );
+
+      assert.equal(res.code, 0, `[${tc.name}] expected exit 0: ${res.stderr}`);
+      const logContent = await waitForFileMatch(logFile, /worker done pane=w9:p99/);
+      assert.match(logContent, new RegExp(`created tab label=${label} pane=w9:p99 focus=${tc.expectedFlag}`));
+
+      const calls = fs.readFileSync(recordFile, 'utf8').trim().split('\n');
+      const hasPaneQuery = calls.some((c) => c === 'pane current --pane w9:p1');
+      assert.equal(hasPaneQuery, tc.expectPaneQuery, `[${tc.name}] pane query mismatch: ${calls.join(' | ')}`);
+      const tabCreateCall = calls.find((c) => c.startsWith('tab create '));
+      assert.ok(tabCreateCall, `[${tc.name}] missing tab create call`);
+      assert.match(
+        tabCreateCall,
+        new RegExp(`^tab create --workspace w9 --cwd .* --label ${label} ${tc.expectedFlag}$`),
+        `[${tc.name}] unexpected tab create args: ${tabCreateCall}`,
+      );
+      if (tc.expectPaneQuery) {
+        const waitIdx = calls.findIndex((c) => c.startsWith('agent wait '));
+        const queryIdx = calls.findIndex((c) => c === 'pane current --pane w9:p1');
+        const createIdx = calls.findIndex((c) => c.startsWith('tab create '));
+        assert.ok(waitIdx >= 0 && waitIdx < queryIdx && queryIdx < createIdx,
+          `[${tc.name}] pane current must run after agent wait and before tab create: ${calls.join(' | ')}`);
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(logFile, { force: true });
+      fs.rmSync(lockFile, { force: true });
+      cleanupGateFiles(logFile);
     }
   }
 });
@@ -298,6 +420,7 @@ exec "${realSetsid}" "$@"
     fs.rmSync(tmpDir, { recursive: true, force: true });
     fs.rmSync(logFile, { force: true });
     fs.rmSync(lockFile, { force: true });
+    cleanupGateFiles(logFile);
   }
 });
 
@@ -337,5 +460,6 @@ exit 0
     fs.rmSync(tmpDir, { recursive: true, force: true });
     fs.rmSync(logFile, { force: true });
     fs.rmSync(lockFile, { force: true });
+    cleanupGateFiles(logFile);
   }
 });
