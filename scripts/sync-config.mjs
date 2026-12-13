@@ -27,11 +27,18 @@ import {
   parseSimpleTomlValue,
   parseTomlAssignmentLine,
   parseTomlHeaderLine,
+  readUtf8FileStrict,
   redactDisplayArray,
   safeJsonErrorSummary,
   sanitizeDisplayString,
 } from './privacy.mjs';
-import { formatTomlValue, parseBaseTomlStrict, parseTomlDocument } from './toml.mjs';
+import {
+  assertValidUnicodeScalars,
+  formatTomlValue,
+  lookupTomlNode,
+  parseBaseTomlStrict,
+  parseTomlDocument,
+} from './toml.mjs';
 
 export { formatTomlValue };
 
@@ -475,9 +482,19 @@ export function mergeCodexToml(existingText, baseText, overlaySections = new Map
     for (const ent of b.entries) outLines.push(ent.line);
   }
   const content = outLines.length > 0 ? `${outLines.join('\n')}\n` : '';
-  // Full TOML 1.0.0 validation on candidate output before returning to Phase 2
+  // Full TOML 1.0.0 validation AND scope-placement verification on candidate output
   if (content) {
-    parseTomlDocument(content);
+    const parsedOut = parseTomlDocument(content);
+    for (const [section, entries] of patchSections.entries()) {
+      const secSegments = section ? section.split('.') : [];
+      for (const key of entries.keys()) {
+        const node = lookupTomlNode(parsedOut, [...secSegments, key]);
+        if (!node || node.kind !== 'value') {
+          const scopeLabel = section ? `[${section}].${key}` : key;
+          throw new Error(`TOML merge verification failed: expected '${scopeLabel}' in target scope`);
+        }
+      }
+    }
   }
   return { content, changed: content !== existingText, changes };
 }
@@ -554,10 +571,27 @@ function assertNotSymlink(filePath) {
   return lstat;
 }
 
+function assertValidJsonUnicode(node, filePath) {
+  if (typeof node === 'string') {
+    assertValidUnicodeScalars(node, filePath);
+    return;
+  }
+  if (Array.isArray(node)) {
+    for (const item of node) assertValidJsonUnicode(item, filePath);
+    return;
+  }
+  if (isPlainObject(node)) {
+    for (const [k, v] of Object.entries(node)) {
+      assertValidUnicodeScalars(k, filePath);
+      assertValidJsonUnicode(v, filePath);
+    }
+  }
+}
+
 function readJsonFileStrict(filePath, { allowEmpty = true } = {}) {
   const lstat = assertNotSymlink(filePath);
   if (!lstat) return { exists: false, data: {}, raw: '', mode: null };
-  const raw = fs.readFileSync(filePath, 'utf8');
+  const raw = readUtf8FileStrict(filePath);
   if (!raw.trim()) {
     if (!allowEmpty) {
       throw new Error(`Target file at ${filePath} is empty; configure it before syncing`);
@@ -569,10 +603,14 @@ function readJsonFileStrict(filePath, { allowEmpty = true } = {}) {
     if (!isPlainObject(parsed)) {
       throw new Error('root value must be a JSON object');
     }
+    assertValidJsonUnicode(parsed, filePath);
     return { exists: true, data: parsed, raw, mode: lstat.mode & 0o777 };
   } catch (err) {
     if (err.message === 'root value must be a JSON object') {
       throw new Error(`Failed to parse JSON at ${filePath}: root value must be a JSON object`);
+    }
+    if (err.message.startsWith('Invalid Unicode:')) {
+      throw err;
     }
     throw new Error(`Failed to parse JSON at ${filePath}: ${safeJsonErrorSummary(err)}`);
   }
@@ -589,7 +627,7 @@ function readRequiredBaseToml(filePath) {
   if (!fs.existsSync(filePath)) {
     throw new Error(`Required base config not found: ${filePath}`);
   }
-  return fs.readFileSync(filePath, 'utf8');
+  return readUtf8FileStrict(filePath);
 }
 
 function assertPlainObjectProp(parent, prop, fullPath) {
@@ -839,7 +877,7 @@ function planCodexTarget({ targetPath, baseTomlPath, localOverlay, backup }) {
   const existingStat = assertNotSymlink(targetPath);
   const exists = Boolean(existingStat);
   const existingMode = existingStat ? existingStat.mode & 0o777 : null;
-  const existingText = exists ? fs.readFileSync(targetPath, 'utf8') : '';
+  const existingText = exists ? readUtf8FileStrict(targetPath) : '';
   const overlaySections = localOverlay ? codexOverlayToSections(localOverlay) : new Map();
   const { content, changed: contentChanged, changes } = mergeCodexToml(existingText, baseText, overlaySections);
 

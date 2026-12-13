@@ -2,6 +2,22 @@
  * Shared privacy, redaction, and lightweight TOML lexical helpers used by both
  * `scripts/lint-skills.mjs` and `scripts/sync-config.mjs`.
  */
+import fs from 'node:fs';
+
+const UTF8_STRICT_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+/**
+ * Read a file as strict UTF-8, rejecting invalid byte sequences (e.g. 0xFF)
+ * instead of silently replacing them with U+FFFD.
+ */
+export function readUtf8FileStrict(filePath) {
+  const bytes = fs.readFileSync(filePath);
+  try {
+    return UTF8_STRICT_DECODER.decode(bytes);
+  } catch {
+    throw new Error(`Invalid UTF-8 encoding in ${filePath}`);
+  }
+}
 
 const TOKEN_METRIC_WORDS = new Set([
   'budget',
@@ -126,64 +142,153 @@ const URL_SENSITIVE_QUERY_RE =
 const INLINE_SECRET_VALUE_RE =
   /(?:\bsk-(?:ant-)?[A-Za-z0-9_-]{10,}\b|\bghp_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bAKIA[0-9A-Z]{16}\b|\bBearer\s+(?!<)[A-Za-z0-9._-]{12,}\b)/i;
 
-const SENSITIVE_ARG_FLAG_RE =
-  /^(?:-H|--header|--(?:[a-z0-9_-]*-)?(?:api[-_]?key|token|secret|password|auth(?:orization)?))$/i;
-
-const ENV_ASSIGN_IN_STR_RE = /(?:^|[\s;|&(])([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|[^\s"'`;|&]+)/g;
 const HEADER_KV_IN_STR_RE = /(?:^|[\s"';])([A-Za-z][A-Za-z0-9_-]*)\s*:\s*([^\s"';]+)/g;
-const CLI_FLAG_IN_STR_RE = /(?:^|\s)--([A-Za-z][A-Za-z0-9_-]*)(?:=|\s+)("[^"]*"|'[^']*'|[^\s"'`;|&]+)/g;
-const SHORT_HEADER_FLAG_RE = /(?:^|\s)-H\s+("[^"]*"|'[^']*'|[^\s"'`;|&]+)/g;
 
 function isPlaceholderVal(raw) {
   const unquoted = String(raw || '').replace(/^["']|["']$/g, '').trim();
   return !unquoted || unquoted.startsWith('<');
 }
 
-function hasDynamicSensitivePattern(value) {
-  // 1. Inline env assignments like `env AUTH=SYNTH helper` or `SERVICE_AUTH=SYNTH`
-  ENV_ASSIGN_IN_STR_RE.lastIndex = 0;
-  let m;
-  while ((m = ENV_ASSIGN_IN_STR_RE.exec(value)) !== null) {
-    if (!isPlaceholderVal(m[2]) && isSensitiveKeyName(m[1])) return true;
-  }
+/**
+ * Split a command string into shell-like tokens while respecting single and
+ * double quotes (unquoting outer quotes of each token so `env "AUTH_TOKEN=SYNTH"`
+ * yields `AUTH_TOKEN=SYNTH` and `-H "X-Auth: SYNTH"` yields `["-H", "X-Auth: SYNTH"]`).
+ */
+export function tokenizeShellLike(str) {
+  const tokens = [];
+  let cur = '';
+  let inToken = false;
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
 
-  // 2. Inline header name:value pairs like `"X-Auth: SYNTH"`, `Authorization: ...`
-  HEADER_KV_IN_STR_RE.lastIndex = 0;
-  while ((m = HEADER_KV_IN_STR_RE.exec(value)) !== null) {
-    const headerName = m[1];
-    const headerVal = m[2];
-    if (headerVal.startsWith('//')) continue; // skip URL schemes like https://
-    if (!isPlaceholderVal(headerVal) && isSensitiveKeyName(headerName)) return true;
-  }
-
-  // 3. Long CLI flags like `--token SYNTH`, `--access-token SYNTH`, `--header "X-Auth: SYNTH"`, `--header=...`
-  CLI_FLAG_IN_STR_RE.lastIndex = 0;
-  while ((m = CLI_FLAG_IN_STR_RE.exec(value)) !== null) {
-    const flagName = m[1];
-    const flagVal = m[2];
-    if (isPlaceholderVal(flagVal)) continue;
-    if (flagName.toLowerCase() === 'header') {
-      const inner = flagVal.replace(/^["']|["']$/g, '');
-      const colonIdx = inner.indexOf(':');
-      if (colonIdx > 0) {
-        const hName = inner.slice(0, colonIdx).trim();
-        const hVal = inner.slice(colonIdx + 1).trim();
-        if (!isPlaceholderVal(hVal) && isSensitiveKeyName(hName)) return true;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (inDouble) {
+      if (escaped) {
+        cur += ch;
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inDouble = false;
+      } else {
+        cur += ch;
       }
       continue;
     }
-    if (isSensitiveKeyName(flagName)) return true;
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else cur += ch;
+      continue;
+    }
+    if (/\s/.test(ch) || ch === ';' || ch === '|' || ch === '&') {
+      if (inToken) {
+        tokens.push(cur);
+        cur = '';
+        inToken = false;
+      }
+      continue;
+    }
+    inToken = true;
+    if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '\\' && i + 1 < str.length) {
+      cur += str[++i];
+    } else {
+      cur += ch;
+    }
+  }
+  if (inToken) tokens.push(cur);
+  return { tokens, unterminatedQuote: inSingle || inDouble };
+}
+
+/**
+ * Return true if a CLI flag token (e.g. `--token`, `--private-key`, `--cookie`,
+ * `--header`, `-H`) is used to pass credentials or auth headers.
+ */
+export function isSensitiveCliFlag(flag) {
+  if (typeof flag !== 'string') return false;
+  const trimmed = flag.trim();
+  if (trimmed === '-H') return true;
+  if (!trimmed.startsWith('--')) return false;
+  const name = trimmed.slice(2);
+  if (!name || name.includes('=')) return false;
+  if (name.toLowerCase() === 'header') return true;
+  return isSensitiveKeyName(name);
+}
+
+function isSensitiveHeaderSpec(headerText) {
+  if (typeof headerText !== 'string') return false;
+  const idx = headerText.indexOf(':');
+  if (idx <= 0) return false;
+  const hName = headerText.slice(0, idx).trim();
+  const hVal = headerText.slice(idx + 1).trim();
+  if (hVal.startsWith('//')) return false;
+  return !isPlaceholderVal(hVal) && isSensitiveKeyName(hName);
+}
+
+function isSensitiveEnvAssignment(tokenText) {
+  if (typeof tokenText !== 'string') return false;
+  const m = tokenText.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/);
+  if (!m) return false;
+  return !isPlaceholderVal(m[2]) && isSensitiveKeyName(m[1]);
+}
+
+/**
+ * Return true if a single CLI argument token carries credentials on its own
+ * (e.g. `AUTH_TOKEN=SYNTH`, `--token=SYNTH`, `--private-key=SYNTH`, `--header=X-Auth: SYNTH`).
+ */
+export function isSensitiveSingleArg(arg) {
+  if (typeof arg !== 'string' || !arg) return false;
+  if (isSensitiveEnvAssignment(arg)) return true;
+
+  const flagEq = arg.match(/^--([A-Za-z][A-Za-z0-9_-]*)=(.+)$/);
+  if (flagEq) {
+    const [, flagName, flagVal] = flagEq;
+    if (isPlaceholderVal(flagVal)) return false;
+    if (flagName.toLowerCase() === 'header') {
+      return isSensitiveHeaderSpec(flagVal);
+    }
+    return isSensitiveKeyName(flagName);
   }
 
-  // 4. Short `-H "X-Auth: SYNTH"` headers
-  SHORT_HEADER_FLAG_RE.lastIndex = 0;
-  while ((m = SHORT_HEADER_FLAG_RE.exec(value)) !== null) {
-    const inner = m[1].replace(/^["']|["']$/g, '');
-    const colonIdx = inner.indexOf(':');
-    if (colonIdx > 0) {
-      const hName = inner.slice(0, colonIdx).trim();
-      const hVal = inner.slice(colonIdx + 1).trim();
-      if (!isPlaceholderVal(hVal) && isSensitiveKeyName(hName)) return true;
+  if (arg.startsWith('-H') && arg.length > 2) {
+    return isSensitiveHeaderSpec(arg.slice(2));
+  }
+
+  if (isSensitiveHeaderSpec(arg)) return true;
+  return false;
+}
+
+function isHeaderFlag(flag) {
+  return typeof flag === 'string' && (flag === '-H' || flag.toLowerCase() === '--header');
+}
+
+function hasDynamicSensitivePattern(value) {
+  // 1. Check inline Header: Value pairs directly in text (covers embedded headers inside prose/commands)
+  HEADER_KV_IN_STR_RE.lastIndex = 0;
+  let m;
+  while ((m = HEADER_KV_IN_STR_RE.exec(value)) !== null) {
+    if (m[2].startsWith('//')) continue;
+    if (!isPlaceholderVal(m[2]) && isSensitiveKeyName(m[1])) return true;
+  }
+
+  // 2. Shell-like tokenization so boolean flags like `--verbose` never swallow a following `--access-token`
+  const { tokens } = tokenizeShellLike(value);
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (isSensitiveSingleArg(tok)) return true;
+    if (i + 1 < tokens.length && isSensitiveCliFlag(tok)) {
+      const next = tokens[i + 1];
+      if (isPlaceholderVal(next)) continue;
+      if (isHeaderFlag(tok)) {
+        if (isSensitiveHeaderSpec(next)) return true;
+      } else if (!next.startsWith('-')) {
+        return true;
+      }
     }
   }
 
@@ -211,16 +316,24 @@ export function containsSensitiveValue(value) {
 }
 
 /**
- * Return true if an argument array passes a credential value right after a
- * secret-carrying CLI flag (e.g. `["--token", "SYNTH"]`).
+ * Return true if an argument array passes credentials via a single arg
+ * (`--header=X-Auth: SYNTH`, `AUTH_TOKEN=SYNTH`) or a flag/value pair
+ * (`--private-key`, `SYNTH`, `-H`, `X-Auth: SYNTH`).
  */
 export function containsSensitiveArgPair(arr) {
   if (!Array.isArray(arr)) return false;
-  for (let i = 0; i < arr.length - 1; i++) {
-    const flag = arr[i];
-    const next = arr[i + 1];
-    if (typeof flag === 'string' && typeof next === 'string' && SENSITIVE_ARG_FLAG_RE.test(flag)) {
-      if (!next.startsWith('<')) return true;
+  for (let i = 0; i < arr.length; i++) {
+    const item = arr[i];
+    if (Array.isArray(item) && containsSensitiveArgPair(item)) return true;
+    if (typeof item === 'string' && isSensitiveSingleArg(item)) return true;
+    if (i + 1 < arr.length && typeof item === 'string' && typeof arr[i + 1] === 'string' && isSensitiveCliFlag(item)) {
+      const next = arr[i + 1];
+      if (isPlaceholderVal(next)) continue;
+      if (isHeaderFlag(item)) {
+        if (isSensitiveHeaderSpec(next) || !next.startsWith('-')) return true;
+      } else {
+        return true;
+      }
     }
   }
   return false;
@@ -241,21 +354,25 @@ export function sanitizeDisplayString(value) {
 }
 
 /**
- * Redact secret values passed in split CLI argument arrays like `["--token", "SYNTH"]`.
+ * Redact secret values passed in CLI argument arrays (both split flag/value pairs
+ * like `["--private-key", "SYNTH"]` and inline forms like `["--header=X-Auth: SYNTH"]`).
  */
 export function redactDisplayArray(arr, itemRedactor = (x) => x) {
   const out = [];
   for (let i = 0; i < arr.length; i++) {
     const prev = i > 0 ? arr[i - 1] : null;
+    const cur = arr[i];
     if (
       typeof prev === 'string'
-      && SENSITIVE_ARG_FLAG_RE.test(prev)
-      && typeof arr[i] === 'string'
-      && !arr[i].startsWith('<')
+      && isSensitiveCliFlag(prev)
+      && typeof cur === 'string'
+      && !isPlaceholderVal(cur)
     ) {
       out.push('<redacted>');
+    } else if (typeof cur === 'string' && isSensitiveSingleArg(cur)) {
+      out.push('<redacted>');
     } else {
-      out.push(itemRedactor(arr[i]));
+      out.push(itemRedactor(cur));
     }
   }
   return out;
@@ -505,49 +622,6 @@ export function parseSimpleTomlValue(rawValue) {
   return { ok: false };
 }
 
-const TOML_DATETIME_RE =
-  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$|^\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
-
-/**
- * Validate whether a single-line TOML value expression is syntactically valid
- * (primitives, RFC3339 date/time, arrays, or inline tables with valid nested values).
- */
-export function isValidTomlSingleLineValue(rawValue) {
-  const s = String(rawValue || '').trim();
-  if (!s) return false;
-  if (parseSimpleTomlValue(s).ok) return true;
-  if (TOML_DATETIME_RE.test(s)) return true;
-
-  if (s.startsWith('[') && s.endsWith(']')) {
-    const inner = s.slice(1, -1).trim();
-    if (!inner) return true;
-    const items = splitTopLevelTomlList(inner);
-    if (!items) return false;
-    return items.every((item) => isValidTomlSingleLineValue(item));
-  }
-
-  if (s.startsWith('{') && s.endsWith('}')) {
-    const inner = s.slice(1, -1).trim();
-    if (!inner) return true;
-    // TOML inline tables forbid trailing commas
-    const pairs = splitTopLevelTomlList(inner, { allowTrailingComma: false });
-    if (!pairs) return false;
-    const seen = new Set();
-    for (const pair of pairs) {
-      const lhs = readTomlKeyPath(pair, 0, '=');
-      if (!lhs) return false;
-      const sig = JSON.stringify(lhs.segments);
-      if (seen.has(sig)) return false;
-      seen.add(sig);
-      const rhs = pair.slice(lhs.nextPos + 1).trim();
-      if (!isValidTomlSingleLineValue(rhs)) return false;
-    }
-    return true;
-  }
-
-  return false;
-}
-
 function splitTopLevelTomlList(inner, { allowTrailingComma = true } = {}) {
   const parts = [];
   let start = 0;
@@ -612,8 +686,12 @@ export function advanceTomlMultilineState(line, state) {
         continue;
       }
       if (line.slice(i, i + 3) === '"""') {
+        // TOML 1.0: consume 3..5 consecutive closing quotes together so trailing
+        // embedded quotes (e.g. `"""Return "done""""`) never reopen a string.
+        let qCount = 0;
+        while (line[i + qCount] === '"') qCount++;
         quote = null;
-        i += 3;
+        i += Math.min(qCount, 5);
         continue;
       }
       i++;
@@ -622,8 +700,10 @@ export function advanceTomlMultilineState(line, state) {
 
     if (quote === "'''") {
       if (line.slice(i, i + 3) === "'''") {
+        let qCount = 0;
+        while (line[i + qCount] === "'") qCount++;
         quote = null;
-        i += 3;
+        i += Math.min(qCount, 5);
         continue;
       }
       i++;

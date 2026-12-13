@@ -16,7 +16,27 @@ function isControlDisallowedInBasicString(cp) {
 }
 
 function isControlDisallowedInMultilineString(cp) {
-  return (cp >= 0x00 && cp <= 0x08) || cp === 0x0B || cp === 0x0C || (cp >= 0x0E && cp <= 0x1F) || cp === 0x7F;
+  return (cp >= 0x00 && cp <= 0x08) || cp === 0x0B || cp === 0x0C || (cp >= 0x0D && cp <= 0x1F) || cp === 0x7F;
+}
+
+/**
+ * Verify a JS string contains only valid Unicode scalar values (no lone UTF-16 surrogates).
+ */
+export function assertValidUnicodeScalars(str, label = 'string') {
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        i++; // valid surrogate pair
+        continue;
+      }
+      throw new Error(`Invalid Unicode: unpaired high surrogate in ${label}`);
+    }
+    if (code >= 0xDC00 && code <= 0xDFFF) {
+      throw new Error(`Invalid Unicode: unpaired low surrogate in ${label}`);
+    }
+  }
 }
 
 function daysInMonth(year, month) {
@@ -45,6 +65,7 @@ function isValidOffsetParts(oh, om) {
  * control characters disallowed unescaped in TOML (including U+007F).
  */
 export function formatTomlString(str) {
+  assertValidUnicodeScalars(str, 'TOML string');
   let out = '"';
   for (let i = 0; i < str.length; i++) {
     const ch = str[i];
@@ -58,6 +79,9 @@ export function formatTomlString(str) {
     else if (code === 0x0D) out += '\\r';
     else if ((code >= 0x00 && code <= 0x1F) || code === 0x7F) {
       out += `\\u${code.toString(16).padStart(4, '0')}`;
+    } else if (code >= 0xD800 && code <= 0xDBFF) {
+      out += str.slice(i, i + 2);
+      i++;
     } else {
       out += ch;
     }
@@ -99,12 +123,14 @@ function makeValueNode(value) {
  * table/scalar/array-of-tables scope conflict.
  */
 export function parseTomlDocument(input) {
-  const src = String(input || '').replace(/\r\n/g, '\n');
+  const rawStr = String(input || '');
+  assertValidUnicodeScalars(rawStr, 'TOML document');
+  const src = rawStr.replace(/\r\n/g, '\n');
   let pos = 0;
   let line = 1;
 
-  const fail = (reason) => {
-    throw new Error(`Invalid TOML at line ${line}: ${reason}`);
+  const fail = (reason, errLine = line) => {
+    throw new Error(`Invalid TOML at line ${errLine}: ${reason}`);
   };
 
   const peek = (offset = 0) => src[pos + offset];
@@ -418,7 +444,7 @@ export function parseTomlDocument(input) {
     }
   };
 
-  const assignInTable = (tableNode, segments, valNode) => {
+  const assignInTable = (tableNode, segments, valNode, errLine = line) => {
     let cur = tableNode;
     for (let i = 0; i < segments.length - 1; i++) {
       const seg = segments[i];
@@ -426,13 +452,15 @@ export function parseTomlDocument(input) {
         cur.props.set(seg, makeTableNode({ explicit: false, inline: false, dotted: true }));
       }
       const next = cur.props.get(seg);
-      if (next.kind !== 'table') fail('dotted key conflicts with existing non-table value');
-      if (next.inline) fail('cannot extend inline table via dotted key');
-      if (next.explicit) fail('cannot extend explicit table via dotted key');
+      if (next.kind !== 'table') fail('dotted key conflicts with existing non-table value', errLine);
+      if (next.inline) fail('cannot extend inline table via dotted key', errLine);
+      if (next.explicit) fail('cannot extend explicit table via dotted key', errLine);
+      // Mark implicitly-created super-table as dotted-defined so a later `[a.b]` header is rejected
+      next.dotted = true;
       cur = next;
     }
     const leaf = segments[segments.length - 1];
-    if (cur.props.has(leaf)) fail('duplicate key');
+    if (cur.props.has(leaf)) fail('duplicate key', errLine);
     cur.props.set(leaf, valNode);
   };
 
@@ -487,7 +515,7 @@ export function parseTomlDocument(input) {
   const root = makeTableNode({ explicit: true });
   let currentTable = root;
 
-  const navigateHeader = (segments, isArrayTable) => {
+  const navigateHeader = (segments, isArrayTable, errLine = line) => {
     let cur = root;
     for (let i = 0; i < segments.length - 1; i++) {
       const seg = segments[i];
@@ -496,14 +524,14 @@ export function parseTomlDocument(input) {
       }
       const next = cur.props.get(seg);
       if (next.kind === 'table') {
-        if (next.inline) fail('cannot define subtable under inline table');
+        if (next.inline) fail('cannot define subtable under inline table', errLine);
         cur = next;
       } else if (next.kind === 'arrayTable') {
-        if (next.items.length === 0) fail('empty array of tables');
+        if (next.items.length === 0) fail('empty array of tables', errLine);
         // TOML 1.0: subtables under an array-of-tables attach to the most recent element
         cur = next.items[next.items.length - 1];
       } else {
-        fail('table header conflicts with existing scalar value');
+        fail('table header conflicts with existing scalar value', errLine);
       }
     }
 
@@ -513,7 +541,7 @@ export function parseTomlDocument(input) {
         cur.props.set(leaf, makeArrayTableNode());
       }
       const node = cur.props.get(leaf);
-      if (node.kind !== 'arrayTable') fail('array-of-tables conflicts with existing table or scalar');
+      if (node.kind !== 'arrayTable') fail('array-of-tables conflicts with existing table or scalar', errLine);
       const elem = makeTableNode({ explicit: true });
       node.items.push(elem);
       return elem;
@@ -525,9 +553,9 @@ export function parseTomlDocument(input) {
       return created;
     }
     const existing = cur.props.get(leaf);
-    if (existing.kind !== 'table') fail('table conflicts with existing value or array-of-tables');
+    if (existing.kind !== 'table') fail('table conflicts with existing value or array-of-tables', errLine);
     if (existing.explicit || existing.inline || existing.dotted) {
-      fail('duplicate or conflicting table definition');
+      fail('duplicate or conflicting table definition', errLine);
     }
     existing.explicit = true;
     return existing;
@@ -538,33 +566,48 @@ export function parseTomlDocument(input) {
     if (eof()) break;
 
     if (peek() === '[') {
+      const headerLine = line;
       const isArrayTable = peek(1) === '[';
       advance(isArrayTable ? 2 : 1);
       const segs = parseKeyPath();
       skipWs();
       if (isArrayTable) {
-        if (peek() !== ']' || peek(1) !== ']') fail('expected "]]" to close array-of-tables header');
+        if (peek() !== ']' || peek(1) !== ']') fail('expected "]]" to close array-of-tables header', headerLine);
         advance(2);
       } else {
-        if (peek() !== ']') fail('expected "]" to close table header');
+        if (peek() !== ']') fail('expected "]" to close table header', headerLine);
         advance();
       }
       expectLineEndOrEof();
-      currentTable = navigateHeader(segs, isArrayTable);
+      currentTable = navigateHeader(segs, isArrayTable, headerLine);
       continue;
     }
 
+    const assignLine = line;
     const keySegs = parseKeyPath();
     skipWs();
-    if (peek() !== '=') fail('expected "=" after key');
+    if (peek() !== '=') fail('expected "=" after key', assignLine);
     advance();
     const val = parseValue();
     const valNode = val && typeof val === 'object' && val.kind === 'table' ? val : makeValueNode(val);
-    assignInTable(currentTable, keySegs, valNode);
+    assignInTable(currentTable, keySegs, valNode, assignLine);
     expectLineEndOrEof();
   }
 
   return root;
+}
+
+/**
+ * Look up a value node at `segments` (e.g. `['features', 'memories']`) in a
+ * parsed TOML document tree returned by `parseTomlDocument`.
+ */
+export function lookupTomlNode(root, segments) {
+  let cur = root;
+  for (const seg of segments) {
+    if (!cur || cur.kind !== 'table' || !cur.props.has(seg)) return null;
+    cur = cur.props.get(seg);
+  }
+  return cur;
 }
 
 /**
