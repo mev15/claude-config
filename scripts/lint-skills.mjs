@@ -23,6 +23,7 @@ import {
   parseTomlHeaderLine,
   readUtf8FileStrict,
   safeJsonErrorSummary,
+  sanitizeKeyForDisplay,
   validateJsonIntegrity,
 } from './privacy.mjs';
 import { parseBaseTomlStrict } from './toml.mjs';
@@ -168,7 +169,7 @@ export function lintConfigBaseFile(content, relPath) {
       }
       if (node && typeof node === 'object') {
         for (const [k, v] of Object.entries(node)) {
-          const safeKeyLabel = containsSensitiveValue(k) ? '<redacted-key>' : k;
+          const safeKeyLabel = sanitizeKeyForDisplay(k);
           const nextPath = keyPath ? `${keyPath}.${safeKeyLabel}` : safeKeyLabel;
           if (FORBIDDEN_MACHINE_JSON_KEYS.has(k.toLowerCase()) || isSensitiveKeyName(k)) {
             errors.push(`${relPath}: forbidden secret/machine-specific key '${nextPath}' in public base config`);

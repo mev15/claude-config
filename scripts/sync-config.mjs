@@ -32,6 +32,7 @@ import {
   redactDisplayArray,
   safeJsonErrorSummary,
   sanitizeDisplayString,
+  sanitizeKeyForDisplay,
   validateJsonIntegrity,
 } from './privacy.mjs';
 import {
@@ -156,7 +157,8 @@ export function redactJson(value) {
   if (isPlainObject(value)) {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      out[k] = isSensitiveKeyName(k) ? '<redacted>' : redactJson(v);
+      const safeK = sanitizeKeyForDisplay(k);
+      out[safeK] = isSensitiveKeyName(k) || safeK !== k ? '<redacted>' : redactJson(v);
     }
     return out;
   }
@@ -224,17 +226,18 @@ export function codexOverlayToSections(overlay) {
     throw new Error('Invalid codex local overlay: expected JSON object');
   }
   for (const [secKey, entries] of Object.entries(overlay)) {
+    const safeSecKey = sanitizeKeyForDisplay(secKey);
     if (!isPlainObject(entries)) {
-      throw new Error(`Invalid codex local overlay section '${secKey}': expected object`);
+      throw new Error(`Invalid codex local overlay section '${safeSecKey}': expected object`);
     }
     const secName = secKey === 'root' || secKey === '' ? '' : secKey.trim().replace(/\s*\.\s*/g, '.');
     if (secName && !SAFE_TOML_SECTION_RE.test(secName)) {
-      throw new Error(`Invalid codex local overlay section name '${secKey}'`);
+      throw new Error(`Invalid codex local overlay section name '${safeSecKey}'`);
     }
     const map = new Map();
     for (const [k, v] of Object.entries(entries)) {
       if (!SAFE_TOML_KEY_RE.test(k)) {
-        throw new Error(`Invalid codex local overlay key '${k}'`);
+        throw new Error(`Invalid codex local overlay key '${sanitizeKeyForDisplay(k)}'`);
       }
       map.set(k, formatTomlValue(v));
     }
@@ -534,13 +537,14 @@ function summarizeJsonDiff(before, after, prefix = '') {
   const keys = [...new Set([...Object.keys(beforeObj), ...Object.keys(afterObj)])];
 
   for (const k of keys) {
-    const label = prefix ? `${prefix}.${k}` : k;
+    const safeK = sanitizeKeyForDisplay(k);
+    const label = prefix ? `${prefix}.${safeK}` : safeK;
     const hasBefore = Object.prototype.hasOwnProperty.call(beforeObj, k);
     const hasAfter = Object.prototype.hasOwnProperty.call(afterObj, k);
     const bv = beforeObj[k];
     const av = afterObj[k];
 
-    if (isSensitiveKeyName(k)) {
+    if (isSensitiveKeyName(k) || safeK !== k) {
       if (JSON.stringify(bv) !== JSON.stringify(av)) {
         changes.push(`~ ${label}: <redacted>`);
       }
@@ -669,7 +673,9 @@ export function validateLocalOverlay(overlay) {
   }
   for (const key of Object.keys(overlay)) {
     if (!ALLOWED_LOCAL_TOP_KEYS.has(key)) {
-      throw new Error(`Unknown key '${key}' in local overlay; allowed: ${[...ALLOWED_LOCAL_TOP_KEYS].join(', ')}`);
+      throw new Error(
+        `Unknown key '${sanitizeKeyForDisplay(key)}' in local overlay; allowed: ${[...ALLOWED_LOCAL_TOP_KEYS].join(', ')}`,
+      );
     }
   }
   if (overlay.claude !== undefined) {
@@ -691,7 +697,7 @@ export function validateLocalOverlay(overlay) {
     assertPlainObjectProp(overlay, 'agy', 'agy');
     for (const k of Object.keys(overlay.agy)) {
       if (!ALLOWED_LOCAL_AGY_KEYS.has(k)) {
-        throw new Error(`Unknown key 'agy.${k}' in local overlay; allowed: settings, config`);
+        throw new Error(`Unknown key 'agy.${sanitizeKeyForDisplay(k)}' in local overlay; allowed: settings, config`);
       }
       assertPlainObjectProp(overlay.agy, k, `agy.${k}`);
     }

@@ -382,6 +382,59 @@ export function tokenizeShellLike(str) {
       else cur += ch;
       continue;
     }
+    // Preserve `key=$(...)` and `key=`...`` as a single assignment token so outer
+    // sensitive flags/env vars stay attached to their command-substitution value.
+    if (ch === '$' && str[i + 1] === '(' && cur.endsWith('=')) {
+      let depth = 1;
+      let j = i + 2;
+      let subSingle = false;
+      let subDouble = false;
+      let subEscaped = false;
+      while (j < str.length && depth > 0) {
+        const c = str[j];
+        if (subEscaped) {
+          subEscaped = false;
+        } else if (subSingle) {
+          if (c === "'") subSingle = false;
+        } else if (subDouble) {
+          if (c === '\\') subEscaped = true;
+          else if (c === '"') subDouble = false;
+        } else if (c === '\\') {
+          subEscaped = true;
+        } else if (c === "'") {
+          subSingle = true;
+        } else if (c === '"') {
+          subDouble = true;
+        } else if (c === '(') {
+          depth++;
+        } else if (c === ')') {
+          depth--;
+        }
+        j++;
+      }
+      cur += str.slice(i, j);
+      inToken = true;
+      i = j - 1;
+      continue;
+    }
+    if (ch === '`' && cur.endsWith('=')) {
+      let j = i + 1;
+      while (j < str.length) {
+        if (str[j] === '\\' && j + 1 < str.length) {
+          j += 2;
+          continue;
+        }
+        if (str[j] === '`') {
+          j++;
+          break;
+        }
+        j++;
+      }
+      cur += str.slice(i, j);
+      inToken = true;
+      i = j - 1;
+      continue;
+    }
     if (/\s/.test(ch) || ch === ';' || ch === '|' || ch === '&' || ch === '(' || ch === ')' || ch === '`') {
       if (inToken) {
         // Strip leading `$` from `$(...)` command substitution before flushing
@@ -490,9 +543,19 @@ function hasDynamicSensitivePattern(value, depth = 0) {
     const tok = tokens[i];
     if (isSensitiveSingleArg(tok)) return true;
 
-    // Recursively inspect nested shell command strings (e.g. `sh -c 'helper --token SYNTH'`, `bash -lc "env AUTH_TOKEN=SYNTH helper"`)
-    if (depth < 3 && tok !== value && /[\s=:]/.test(tok)) {
-      if (containsSensitiveValueAtDepth(tok, depth + 1)) return true;
+    // Recursively inspect nested shell command strings and assignment RHS values
+    // (e.g. `sh -c 'helper --token SYNTH'`, `--opt=$(AUTH_TOKEN=SYNTH helper)`).
+    if (depth < 3) {
+      if (tok !== value && /[\s=:`(]/.test(tok)) {
+        if (containsSensitiveValueAtDepth(tok, depth + 1)) return true;
+      }
+      const assignEq = tok.match(/^[^\s=]+=(.+)$/);
+      if (assignEq) {
+        const rhs = assignEq[1];
+        if (rhs !== value && /[\s=:`(:-]/.test(rhs)) {
+          if (containsSensitiveValueAtDepth(rhs, depth + 1)) return true;
+        }
+      }
     }
 
     if (i + 1 < tokens.length && isSensitiveCliFlag(tok)) {
@@ -571,6 +634,15 @@ export function sanitizeDisplayString(value) {
     return '<redacted>';
   }
   return out;
+}
+
+/**
+ * Redact object/section/CLI key names in diffs, lint reports, and validation
+ * errors whenever the key name itself embeds credentials (e.g. a tokenized URL).
+ */
+export function sanitizeKeyForDisplay(key) {
+  const raw = String(key ?? '');
+  return containsSensitiveValue(raw) ? '<redacted-key>' : raw;
 }
 
 /**
