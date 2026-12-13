@@ -649,7 +649,7 @@ export function parseBaseTomlStrict(text, { parseHeaderLine, parseAssignmentLine
       }
       const sec = header.segments.join('.');
       if (seenTables.has(sec)) {
-        throw new Error(`Duplicate section '[${sec}]' in base TOML at line ${i + 1}`);
+        throw new Error(`Duplicate section in base TOML at line ${i + 1}`);
       }
       seenTables.add(sec);
       current = sec;
@@ -675,7 +675,7 @@ export function parseBaseTomlStrict(text, { parseHeaderLine, parseAssignmentLine
     const secMap = ensure(current);
     const key = assign.segments[0];
     if (secMap.has(key)) {
-      throw new Error(`Duplicate key '${current ? `[${current}].${key}` : key}' in base TOML at line ${i + 1}`);
+      throw new Error(`Duplicate key in base TOML at line ${i + 1}`);
     }
     secMap.set(key, rawVal);
     totalKeys++;

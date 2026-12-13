@@ -156,14 +156,45 @@ export function redactJson(value) {
   if (Array.isArray(value)) return redactDisplayArray(value, redactJson);
   if (isPlainObject(value)) {
     const out = {};
-    for (const [k, v] of Object.entries(value)) {
+    const entries = Object.entries(value);
+    const totalRedactedKeys = entries.reduce((n, [k]) => n + (sanitizeKeyForDisplay(k) !== k ? 1 : 0), 0);
+    let redactedIdx = 0;
+    for (const [k, v] of entries) {
       const safeK = sanitizeKeyForDisplay(k);
-      out[safeK] = isSensitiveKeyName(k) || safeK !== k ? '<redacted>' : redactJson(v);
+      let outKey = safeK;
+      if (safeK !== k) {
+        redactedIdx++;
+        if (
+          totalRedactedKeys > 1
+          || Object.prototype.hasOwnProperty.call(out, outKey)
+          || Object.prototype.hasOwnProperty.call(value, outKey)
+        ) {
+          outKey = `<redacted-key#${redactedIdx}>`;
+          while (
+            Object.prototype.hasOwnProperty.call(out, outKey)
+            || Object.prototype.hasOwnProperty.call(value, outKey)
+          ) {
+            redactedIdx++;
+            outKey = `<redacted-key#${redactedIdx}>`;
+          }
+        }
+      }
+      out[outKey] = isSensitiveKeyName(k) || safeK !== k ? '<redacted>' : redactJson(v);
     }
     return out;
   }
   if (typeof value === 'string') return sanitizeDisplayString(value);
   return value;
+}
+
+function sanitizeTomlSegmentsForDisplay(segments) {
+  const safe = segments.map((seg) => sanitizeKeyForDisplay(seg)).join('.');
+  return containsSensitiveValue(safe) ? '<redacted-key>' : safe;
+}
+
+function formatTomlScopeForDisplay(secSegments, key) {
+  const safeKey = sanitizeKeyForDisplay(key);
+  return secSegments.length > 0 ? `[${sanitizeTomlSegmentsForDisplay(secSegments)}].${safeKey}` : safeKey;
 }
 
 function redactTomlDisplayValue(val) {
@@ -173,7 +204,11 @@ function redactTomlDisplayValue(val) {
 }
 
 function formatTomlForDisplay(sectionSegments, key, rawValue) {
-  if (sectionSegments.some((seg) => isSensitiveKeyName(seg)) || isSensitiveKeyName(key)) {
+  if (
+    sectionSegments.some((seg) => isSensitiveKeyName(seg) || sanitizeKeyForDisplay(seg) !== seg)
+    || isSensitiveKeyName(key)
+    || sanitizeKeyForDisplay(key) !== key
+  ) {
     return '<redacted>';
   }
   const trimmed = String(rawValue || '').trim();
@@ -334,7 +369,7 @@ function assertNoTomlScopeConflicts(blocks, patchSections) {
     for (const tp of patchTablePaths) {
       if (segmentsStartWith(tp, kp)) {
         throw new Error(
-          `TOML conflict: target scalar key '${kp.join('.')}' conflicts with target section '[${tp.join('.')}]'`,
+          `TOML conflict: target scalar key '${sanitizeTomlSegmentsForDisplay(kp)}' conflicts with target section '[${sanitizeTomlSegmentsForDisplay(tp)}]'`,
         );
       }
     }
@@ -343,6 +378,7 @@ function assertNoTomlScopeConflicts(blocks, patchSections) {
   for (const [secName, kv] of patchSections.entries()) {
     if (kv.size === 0) continue;
     const secSegments = secName ? secName.split('.') : [];
+    const safeSecLabel = sanitizeTomlSegmentsForDisplay(secSegments);
 
     // 1. If targeting a named section [a.b]:
     //    - reject any existing array-of-tables [[a.b]] or overlapping array table
@@ -352,7 +388,7 @@ function assertNoTomlScopeConflicts(blocks, patchSections) {
         if (b.isArrayTable && b.segments.length > 0) {
           if (segmentsStartWith(b.segments, secSegments) || segmentsStartWith(secSegments, b.segments)) {
             throw new Error(
-              `TOML conflict: existing array-of-tables '[[${b.segments.join('.')}]]' conflicts with section '[${secName}]'`,
+              `TOML conflict: existing array-of-tables '[[${sanitizeTomlSegmentsForDisplay(b.segments)}]]' conflicts with section '[${safeSecLabel}]'`,
             );
           }
           continue;
@@ -364,7 +400,7 @@ function assertNoTomlScopeConflicts(blocks, patchSections) {
           const ks = ent.assign.segments;
           if (segmentsStartWith(ks, relSec) || segmentsStartWith(relSec, ks)) {
             throw new Error(
-              `TOML conflict: existing assignment for '${[...b.segments, ...ks].join('.')}' conflicts with section '[${secName}]'`,
+              `TOML conflict: existing assignment for '${sanitizeTomlSegmentsForDisplay([...b.segments, ...ks])}' conflicts with section '[${safeSecLabel}]'`,
             );
           }
         }
@@ -376,11 +412,13 @@ function assertNoTomlScopeConflicts(blocks, patchSections) {
     //    - an existing dotted key `key.sub = ...` in the same table
     for (const key of kv.keys()) {
       const fullPath = [...secSegments, key];
+      const safeFullPath = sanitizeTomlSegmentsForDisplay(fullPath);
       for (const b of blocks) {
         if (b.segments.length > 0 && segmentsStartWith(b.segments, fullPath)) {
-          const kind = b.isArrayTable ? `[[${b.segments.join('.')}]]` : `[${b.segments.join('.')}]`;
+          const safeTable = sanitizeTomlSegmentsForDisplay(b.segments);
+          const kind = b.isArrayTable ? `[[${safeTable}]]` : `[${safeTable}]`;
           throw new Error(
-            `TOML conflict: existing table '${kind}' conflicts with scalar key '${fullPath.join('.')}'`,
+            `TOML conflict: existing table '${kind}' conflicts with scalar key '${safeFullPath}'`,
           );
         }
         if (!b.isArrayTable && segmentsEqual(b.segments, secSegments)) {
@@ -389,7 +427,7 @@ function assertNoTomlScopeConflicts(blocks, patchSections) {
             const ks = ent.assign.segments;
             if (ks.length > 1 && ks[0] === key) {
               throw new Error(
-                `TOML conflict: existing dotted key '${[...secSegments, ...ks].join('.')}' conflicts with '${fullPath.join('.')}'`,
+                `TOML conflict: existing dotted key '${sanitizeTomlSegmentsForDisplay([...secSegments, ...ks])}' conflicts with '${safeFullPath}'`,
               );
             }
           }
@@ -423,7 +461,7 @@ export function mergeCodexToml(existingText, baseText, overlaySections = new Map
     const matchingBlocks = blocks.filter((b) => !b.isArrayTable && segmentsEqual(b.segments, secSegments));
 
     if (matchingBlocks.length > 1) {
-      throw new Error(`TOML conflict: duplicate section '[${section}]' found in existing config`);
+      throw new Error(`TOML conflict: duplicate section '[${sanitizeTomlSegmentsForDisplay(secSegments)}]' found in existing config`);
     }
 
     let block = matchingBlocks[0];
@@ -449,7 +487,7 @@ export function mergeCodexToml(existingText, baseText, overlaySections = new Map
         (ent) => ent.assign && ent.assign.segments.length === 1 && ent.assign.segments[0] === key,
       );
 
-      const scopeLabel = section ? `[${section}].${key}` : key;
+      const scopeLabel = formatTomlScopeForDisplay(secSegments, key);
       const safeDesired = formatTomlForDisplay(secSegments, key, desiredVal);
 
       if (idx >= 0) {
@@ -521,7 +559,7 @@ export function mergeCodexToml(existingText, baseText, overlaySections = new Map
       for (const key of entries.keys()) {
         const node = lookupTomlNode(parsedOut, [...secSegments, key]);
         if (!node || node.kind !== 'value') {
-          const scopeLabel = section ? `[${section}].${key}` : key;
+          const scopeLabel = formatTomlScopeForDisplay(secSegments, key);
           throw new Error(`TOML merge verification failed: expected '${scopeLabel}' in target scope`);
         }
       }

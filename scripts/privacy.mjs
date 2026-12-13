@@ -369,7 +369,13 @@ export function tokenizeShellLike(str) {
         cur += ch;
         escaped = false;
       } else if (ch === '\\') {
-        escaped = true;
+        if (str[i + 1] === '\n') {
+          i++;
+        } else if (str[i + 1] === '\r' && str[i + 2] === '\n') {
+          i += 2;
+        } else {
+          escaped = true;
+        }
       } else if (ch === '"') {
         inDouble = false;
       } else {
@@ -380,6 +386,15 @@ export function tokenizeShellLike(str) {
     if (inSingle) {
       if (ch === "'") inSingle = false;
       else cur += ch;
+      continue;
+    }
+    // POSIX shell line continuation (`\` followed by newline) is elided, never a token.
+    if (ch === '\\' && str[i + 1] === '\n') {
+      i++;
+      continue;
+    }
+    if (ch === '\\' && str[i + 1] === '\r' && str[i + 2] === '\n') {
+      i += 2;
       continue;
     }
     // Preserve `key=$(...)` and `key=`...`` as a single assignment token so outer
@@ -493,7 +508,7 @@ function isSensitiveHeaderSpec(headerText) {
 
 function isSensitiveEnvAssignment(tokenText) {
   if (typeof tokenText !== 'string') return false;
-  const m = tokenText.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/);
+  const m = tokenText.match(/^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]+)$/);
   if (!m) return false;
   return !isPlaceholderVal(m[2]) && isSensitiveKeyName(m[1]);
 }
@@ -506,7 +521,7 @@ export function isSensitiveSingleArg(arg) {
   if (typeof arg !== 'string' || !arg) return false;
   if (isSensitiveEnvAssignment(arg)) return true;
 
-  const flagEq = arg.match(/^--([A-Za-z][A-Za-z0-9_-]*)=(.+)$/);
+  const flagEq = arg.match(/^--([A-Za-z][A-Za-z0-9_-]*)=([\s\S]+)$/);
   if (flagEq) {
     const [, flagName, flagVal] = flagEq;
     if (isPlaceholderVal(flagVal)) return false;
@@ -549,7 +564,7 @@ function hasDynamicSensitivePattern(value, depth = 0) {
       if (tok !== value && /[\s=:`(]/.test(tok)) {
         if (containsSensitiveValueAtDepth(tok, depth + 1)) return true;
       }
-      const assignEq = tok.match(/^[^\s=]+=(.+)$/);
+      const assignEq = tok.match(/^[^\s=]+=([\s\S]+)$/);
       if (assignEq) {
         const rhs = assignEq[1];
         if (rhs !== value && /[\s=:`(:-]/.test(rhs)) {
