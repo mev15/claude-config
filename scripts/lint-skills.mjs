@@ -17,10 +17,12 @@ import {
   containsSensitiveValue,
   inspectTomlComplexValue,
   isSensitiveKeyName,
+  parseSimpleTomlValue,
   parseTomlAssignmentLine,
   parseTomlHeaderLine,
   safeJsonErrorSummary,
 } from './privacy.mjs';
+import { parseBaseTomlStrict } from './toml.mjs';
 
 const PRIVACY_RULES = [
   { label: 'Tailscale host IP (100.64.0.0/10)', re: /\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b(?!\/10\b)/ },
@@ -255,6 +257,8 @@ export function lintConfigBaseFile(content, relPath) {
         ml = advanceTomlMultilineState(assign.rawAfterEq, ml);
         if (ml.quote !== null || ml.bracketDepth !== 0 || ml.braceDepth !== 0) {
           errors.push(`${relPath}:${i + 1}: multiline or unterminated TOML value is not allowed in public base config`);
+        } else if (!complex.ok) {
+          errors.push(`${relPath}:${i + 1}: invalid or unsupported TOML value in public base config`);
         }
       } else {
         errors.push(`${relPath}:${i + 1}: invalid TOML syntax in public base config`);
@@ -264,6 +268,21 @@ export function lintConfigBaseFile(content, relPath) {
         if (containsSensitiveValue(line)) {
           errors.push(`${relPath}:${i + 1}: potential secret/credential value in public base config`);
         }
+      }
+    }
+
+    // Enforce the exact same restricted base-TOML grammar as sync-config.mjs
+    // whenever line-level privacy/section checks did not already reject the file.
+    if (errors.length === 0) {
+      try {
+        parseBaseTomlStrict(content, {
+          parseHeaderLine: parseTomlHeaderLine,
+          parseAssignmentLine: parseTomlAssignmentLine,
+          advanceMultiline: advanceTomlMultilineState,
+          parseSimpleValue: parseSimpleTomlValue,
+        });
+      } catch (err) {
+        errors.push(`${relPath}: ${err.message}`);
       }
     }
   }

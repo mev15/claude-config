@@ -24,7 +24,6 @@ import {
   containsSensitiveArgPair,
   containsSensitiveValue,
   isSensitiveKeyName,
-  isValidTomlSingleLineValue,
   parseSimpleTomlValue,
   parseTomlAssignmentLine,
   parseTomlHeaderLine,
@@ -32,6 +31,9 @@ import {
   safeJsonErrorSummary,
   sanitizeDisplayString,
 } from './privacy.mjs';
+import { formatTomlValue, parseBaseTomlStrict, parseTomlDocument } from './toml.mjs';
+
+export { formatTomlValue };
 
 export const ALL_TARGETS = ['claude', 'codex', 'agy', 'openviking'];
 
@@ -127,17 +129,10 @@ export function redactJson(value) {
   return value;
 }
 
-/**
- * Serialize a simple JS primitive or flat string/number/bool array to TOML literal.
- */
-export function formatTomlValue(value) {
-  if (typeof value === 'string') return JSON.stringify(value);
-  if (typeof value === 'boolean') return value ? 'true' : 'false';
-  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
-  if (Array.isArray(value)) {
-    return `[${value.map((v) => formatTomlValue(v)).join(', ')}]`;
-  }
-  throw new Error(`Unsupported TOML value type: ${typeof value}`);
+function redactTomlDisplayValue(val) {
+  if (typeof val === 'string') return sanitizeDisplayString(val);
+  if (Array.isArray(val)) return redactDisplayArray(val, redactTomlDisplayValue);
+  return val;
 }
 
 function formatTomlForDisplay(sectionSegments, key, rawValue) {
@@ -150,13 +145,10 @@ function formatTomlForDisplay(sectionSegments, key, rawValue) {
   if (!parsed.ok) return '<redacted>';
   if (typeof parsed.value === 'string') {
     const safe = sanitizeDisplayString(parsed.value);
-    return safe === parsed.value ? trimmed : JSON.stringify(safe);
+    return safe === parsed.value ? trimmed : formatTomlValue(safe);
   }
   if (Array.isArray(parsed.value)) {
-    const safeArr = redactDisplayArray(parsed.value, (el) => (
-      typeof el === 'string' ? sanitizeDisplayString(el) : el
-    ));
-    return formatTomlValue(safeArr);
+    return formatTomlValue(redactTomlDisplayValue(parsed.value));
   }
   return trimmed;
 }
@@ -175,74 +167,15 @@ function segmentsStartWith(longer, prefix) {
 
 /**
  * Parse a flat base TOML file (root key=value and simple [section] tables)
- * into Map<sectionName, Map<key, rawValue>>. Error messages never echo raw text.
+ * into Map<sectionName, Map<key, rawValue>> using the shared strict base parser.
  */
 export function parseBaseToml(text) {
-  const sections = new Map();
-  const seenTables = new Set();
-  let current = '';
-  let totalKeys = 0;
-  const ensure = (sec) => {
-    if (!sections.has(sec)) sections.set(sec, new Map());
-    return sections.get(sec);
-  };
-
-  const lines = text.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-
-    const header = parseTomlHeaderLine(line);
-    if (header) {
-      if (header.isArrayTable) {
-        throw new Error(`Unsupported array-of-tables in base TOML at line ${i + 1}`);
-      }
-      // Validate each segment individually BEFORE joining so quoted literal dots
-      // like `["projects.demo"]` can never collapse into nested `[projects.demo]`.
-      if (header.segments.some((seg) => !SAFE_TOML_KEY_RE.test(seg))) {
-        throw new Error(`Unsupported TOML section segment at line ${i + 1}`);
-      }
-      const sec = sectionKey(header.segments);
-      if (!SAFE_TOML_SECTION_RE.test(sec)) {
-        throw new Error(`Unsupported TOML section name at line ${i + 1}`);
-      }
-      if (seenTables.has(sec)) {
-        throw new Error(`Duplicate section '[${sec}]' in base TOML at line ${i + 1}`);
-      }
-      seenTables.add(sec);
-      current = sec;
-      ensure(current);
-      continue;
-    }
-
-    const assign = parseTomlAssignmentLine(line);
-    if (!assign || assign.segments.length !== 1 || !SAFE_TOML_KEY_RE.test(assign.segments[0])) {
-      throw new Error(`Unsupported syntax in base TOML at line ${i + 1}`);
-    }
-    const rawVal = assign.value;
-    if (!rawVal || rawVal.startsWith('"""') || rawVal.startsWith("'''")) {
-      throw new Error(`Multiline or empty TOML value not supported at line ${i + 1}`);
-    }
-    const ml = advanceTomlMultilineState(assign.rawAfterEq, { quote: null, bracketDepth: 0, braceDepth: 0 });
-    if (ml.quote !== null || ml.bracketDepth !== 0 || ml.braceDepth !== 0) {
-      throw new Error(`Multiline or malformed TOML value not supported in base TOML at line ${i + 1}`);
-    }
-    if (!parseSimpleTomlValue(rawVal).ok) {
-      throw new Error(`Invalid TOML value literal in base TOML at line ${i + 1}`);
-    }
-    const secMap = ensure(current);
-    const key = assign.segments[0];
-    if (secMap.has(key)) {
-      throw new Error(`Duplicate key '${current ? `[${current}].${key}` : key}' in base TOML at line ${i + 1}`);
-    }
-    secMap.set(key, rawVal);
-    totalKeys++;
-  }
-  if (totalKeys === 0) {
-    throw new Error('Base TOML config is empty');
-  }
-  return sections;
+  return parseBaseTomlStrict(text, {
+    parseHeaderLine: parseTomlHeaderLine,
+    parseAssignmentLine: parseTomlAssignmentLine,
+    advanceMultiline: advanceTomlMultilineState,
+    parseSimpleValue: parseSimpleTomlValue,
+  });
 }
 
 /**
@@ -292,15 +225,16 @@ function splitTomlBlocks(existingText, { strict = true } = {}) {
   if (!existingText) {
     return [{ section: '', segments: [], isArrayTable: false, headerLine: null, entries: [] }];
   }
+  // Full TOML 1.0.0 structural & lexical validation before splitting blocks
+  if (strict) {
+    parseTomlDocument(existingText);
+  }
   const rawLines = existingText.replace(/\r\n/g, '\n').split('\n');
   if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') {
     rawLines.pop();
   }
 
   const blocks = [{ section: '', segments: [], isArrayTable: false, headerLine: null, entries: [] }];
-  const seenTables = new Set();
-  const seenKeys = new Set();
-  let curArrayKeys = null;
   let ml = { quote: null, bracketDepth: 0, braceDepth: 0 };
 
   for (let i = 0; i < rawLines.length; i++) {
@@ -309,9 +243,6 @@ function splitTomlBlocks(existingText, { strict = true } = {}) {
     if (inMultiline) {
       blocks[blocks.length - 1].entries.push({ line, continuation: true, assign: null, multilineStart: false });
       ml = advanceTomlMultilineState(line, ml);
-      if (strict && (ml.quote === '"' || ml.quote === "'" || ml.bracketDepth < 0 || ml.braceDepth < 0)) {
-        throw new Error(`Invalid TOML syntax at line ${i + 1}`);
-      }
       continue;
     }
 
@@ -323,16 +254,6 @@ function splitTomlBlocks(existingText, { strict = true } = {}) {
 
     const header = parseTomlHeaderLine(line);
     if (header) {
-      if (strict && !header.isArrayTable) {
-        const tableSig = JSON.stringify(header.segments);
-        if (seenTables.has(tableSig)) {
-          throw new Error(`Invalid TOML: duplicate table at line ${i + 1}`);
-        }
-        seenTables.add(tableSig);
-        curArrayKeys = null;
-      } else if (header.isArrayTable) {
-        curArrayKeys = new Set();
-      }
       blocks.push({
         section: header.isArrayTable ? null : sectionKey(header.segments),
         segments: header.segments,
@@ -345,48 +266,14 @@ function splitTomlBlocks(existingText, { strict = true } = {}) {
 
     const assign = parseTomlAssignmentLine(line);
     if (assign) {
-      if (strict && !assign.value) {
-        throw new Error(`Invalid TOML syntax at line ${i + 1}: missing value`);
-      }
       const nextMl = advanceTomlMultilineState(assign.rawAfterEq, ml);
-      if (strict && (nextMl.quote === '"' || nextMl.quote === "'" || nextMl.bracketDepth < 0 || nextMl.braceDepth < 0)) {
-        throw new Error(`Invalid TOML syntax at line ${i + 1}`);
-      }
       const multilineStart = nextMl.quote !== null || nextMl.bracketDepth > 0 || nextMl.braceDepth > 0;
-      if (strict && !multilineStart && !assign.value.startsWith('"""') && !assign.value.startsWith("'''")) {
-        if (!isValidTomlSingleLineValue(assign.value)) {
-          throw new Error(`Invalid TOML value at line ${i + 1}`);
-        }
-      }
-      const curBlock = blocks[blocks.length - 1];
-      if (strict) {
-        if (curBlock.isArrayTable && curArrayKeys) {
-          const localSig = JSON.stringify(assign.segments);
-          if (curArrayKeys.has(localSig)) {
-            throw new Error(`Invalid TOML: duplicate key at line ${i + 1}`);
-          }
-          curArrayKeys.add(localSig);
-        } else {
-          const keySig = JSON.stringify([...curBlock.segments, ...assign.segments]);
-          if (seenKeys.has(keySig)) {
-            throw new Error(`Invalid TOML: duplicate key at line ${i + 1}`);
-          }
-          seenKeys.add(keySig);
-        }
-      }
-      curBlock.entries.push({ line, continuation: false, assign, multilineStart });
+      blocks[blocks.length - 1].entries.push({ line, continuation: false, assign, multilineStart });
       ml = nextMl;
       continue;
     }
 
-    if (strict) {
-      throw new Error(`Invalid TOML syntax at line ${i + 1}`);
-    }
     blocks[blocks.length - 1].entries.push({ line, continuation: false, assign: null, multilineStart: false });
-  }
-
-  if (strict && (ml.quote !== null || ml.bracketDepth !== 0 || ml.braceDepth !== 0)) {
-    throw new Error('Invalid TOML syntax: unterminated multiline value or delimiter');
   }
 
   return blocks;
@@ -588,9 +475,9 @@ export function mergeCodexToml(existingText, baseText, overlaySections = new Map
     for (const ent of b.entries) outLines.push(ent.line);
   }
   const content = outLines.length > 0 ? `${outLines.join('\n')}\n` : '';
-  // Self-validate candidate TOML output before returning to Phase 2 write
+  // Full TOML 1.0.0 validation on candidate output before returning to Phase 2
   if (content) {
-    splitTomlBlocks(content, { strict: true });
+    parseTomlDocument(content);
   }
   return { content, changed: content !== existingText, changes };
 }

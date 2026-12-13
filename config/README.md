@@ -27,7 +27,11 @@ node scripts/sync-config.mjs --apply --sync-hooks
 
 ### `--local` 私有叠加文件结构（不入 Git）
 
-`--local` 优先级高于仓库基线（同键以 `--local` 为准，数组在保留本机已有项的前提下按值去重追加）。各宿主节点均为普通 JSON 对象，其中 `openviking` 直接对应 `ovcli.conf` 的 `plugin` 段（不要额外再包一层 `plugin`）：
+`--local` 优先级高于仓库基线（同键以 `--local` 为准）。数组合并区分两类语义：
+- **集合型数组**（如 `permissions.allow`、`permissions.deny`、`trustedWorkspaces`、`usageIndicators`）：保留本机已有项，按值去重追加新增项；
+- **位置参数数组**（如 `args`、`argv`、`commandArgs`，或包含重复 CLI flag / `--token <val>` 配对的参数数组）：整体替换以保留标志与参数的位置对应关系，在 `--local` 中需提供完整参数列表。
+
+各宿主节点均为普通 JSON 对象，其中 `openviking` 直接对应 `ovcli.conf` 的 `plugin` 段（不要额外再包一层 `plugin`）：
 
 ```json
 {

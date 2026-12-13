@@ -124,14 +124,75 @@ const URL_SENSITIVE_QUERY_RE =
   /([?&](?:api[_-]?key|access[_-]?token|auth[_-]?token|token|auth|key|secret|password|sig|signature)=)(?!<)([^&#\s"'`]+)/gi;
 
 const INLINE_SECRET_VALUE_RE =
-  /(?:\bsk-(?:ant-)?[A-Za-z0-9_-]{10,}\b|\bghp_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bAKIA[0-9A-Z]{16}\b|\bBearer\s+(?!<)[A-Za-z0-9._-]{12,}\b|\b(?:Authorization|X-API-Key)\s*:\s*(?!<)\S+|--(?:[a-z0-9_-]*-)?(?:api[-_]?key|token|secret|password|auth(?:orization)?)(?:=|\s+)(?!<)\S+|\b[A-Z0-9_]*(?:API_KEY|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|PRIVATE_KEY|PASSWORD|SECRET|TOKEN)[A-Z0-9_]*=(?!<)\S+)/i;
+  /(?:\bsk-(?:ant-)?[A-Za-z0-9_-]{10,}\b|\bghp_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bAKIA[0-9A-Z]{16}\b|\bBearer\s+(?!<)[A-Za-z0-9._-]{12,}\b)/i;
 
 const SENSITIVE_ARG_FLAG_RE =
   /^(?:-H|--header|--(?:[a-z0-9_-]*-)?(?:api[-_]?key|token|secret|password|auth(?:orization)?))$/i;
 
+const ENV_ASSIGN_IN_STR_RE = /(?:^|[\s;|&(])([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|[^\s"'`;|&]+)/g;
+const HEADER_KV_IN_STR_RE = /(?:^|[\s"';])([A-Za-z][A-Za-z0-9_-]*)\s*:\s*([^\s"';]+)/g;
+const CLI_FLAG_IN_STR_RE = /(?:^|\s)--([A-Za-z][A-Za-z0-9_-]*)(?:=|\s+)("[^"]*"|'[^']*'|[^\s"'`;|&]+)/g;
+const SHORT_HEADER_FLAG_RE = /(?:^|\s)-H\s+("[^"]*"|'[^']*'|[^\s"'`;|&]+)/g;
+
+function isPlaceholderVal(raw) {
+  const unquoted = String(raw || '').replace(/^["']|["']$/g, '').trim();
+  return !unquoted || unquoted.startsWith('<');
+}
+
+function hasDynamicSensitivePattern(value) {
+  // 1. Inline env assignments like `env AUTH=SYNTH helper` or `SERVICE_AUTH=SYNTH`
+  ENV_ASSIGN_IN_STR_RE.lastIndex = 0;
+  let m;
+  while ((m = ENV_ASSIGN_IN_STR_RE.exec(value)) !== null) {
+    if (!isPlaceholderVal(m[2]) && isSensitiveKeyName(m[1])) return true;
+  }
+
+  // 2. Inline header name:value pairs like `"X-Auth: SYNTH"`, `Authorization: ...`
+  HEADER_KV_IN_STR_RE.lastIndex = 0;
+  while ((m = HEADER_KV_IN_STR_RE.exec(value)) !== null) {
+    const headerName = m[1];
+    const headerVal = m[2];
+    if (headerVal.startsWith('//')) continue; // skip URL schemes like https://
+    if (!isPlaceholderVal(headerVal) && isSensitiveKeyName(headerName)) return true;
+  }
+
+  // 3. Long CLI flags like `--token SYNTH`, `--access-token SYNTH`, `--header "X-Auth: SYNTH"`, `--header=...`
+  CLI_FLAG_IN_STR_RE.lastIndex = 0;
+  while ((m = CLI_FLAG_IN_STR_RE.exec(value)) !== null) {
+    const flagName = m[1];
+    const flagVal = m[2];
+    if (isPlaceholderVal(flagVal)) continue;
+    if (flagName.toLowerCase() === 'header') {
+      const inner = flagVal.replace(/^["']|["']$/g, '');
+      const colonIdx = inner.indexOf(':');
+      if (colonIdx > 0) {
+        const hName = inner.slice(0, colonIdx).trim();
+        const hVal = inner.slice(colonIdx + 1).trim();
+        if (!isPlaceholderVal(hVal) && isSensitiveKeyName(hName)) return true;
+      }
+      continue;
+    }
+    if (isSensitiveKeyName(flagName)) return true;
+  }
+
+  // 4. Short `-H "X-Auth: SYNTH"` headers
+  SHORT_HEADER_FLAG_RE.lastIndex = 0;
+  while ((m = SHORT_HEADER_FLAG_RE.exec(value)) !== null) {
+    const inner = m[1].replace(/^["']|["']$/g, '');
+    const colonIdx = inner.indexOf(':');
+    if (colonIdx > 0) {
+      const hName = inner.slice(0, colonIdx).trim();
+      const hVal = inner.slice(colonIdx + 1).trim();
+      if (!isPlaceholderVal(hVal) && isSensitiveKeyName(hName)) return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Return true if a string value embeds URL credentials, sensitive query params,
- * secret tokens, inline env secret assignments, or secret CLI flags.
+ * secret tokens, inline env secret assignments, sensitive headers, or secret CLI flags.
  */
 export function containsSensitiveValue(value) {
   if (typeof value !== 'string' || !value) return false;
@@ -145,7 +206,8 @@ export function containsSensitiveValue(value) {
     return true;
   }
   URL_SENSITIVE_QUERY_RE.lastIndex = 0;
-  return INLINE_SECRET_VALUE_RE.test(value);
+  if (INLINE_SECRET_VALUE_RE.test(value)) return true;
+  return hasDynamicSensitivePattern(value);
 }
 
 /**
@@ -172,7 +234,7 @@ export function sanitizeDisplayString(value) {
   if (typeof value !== 'string') return value;
   let out = value.replace(URL_USERINFO_RE, '$1<redacted>$3');
   out = out.replace(URL_SENSITIVE_QUERY_RE, '$1<redacted>');
-  if (INLINE_SECRET_VALUE_RE.test(out)) {
+  if (INLINE_SECRET_VALUE_RE.test(out) || hasDynamicSensitivePattern(out)) {
     return '<redacted>';
   }
   return out;
@@ -616,36 +678,39 @@ export function inspectTomlComplexValue(rawValue, prefixSegments = []) {
 
   if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
     const inner = trimmed.slice(1, -1).trim();
-    const pairs = splitTopLevelTomlList(inner) || [];
+    const pairs = inner ? splitTopLevelTomlList(inner, { allowTrailingComma: false }) : [];
+    if (pairs === null) return { ok: false, keyPaths, stringValues };
     for (const pair of pairs) {
-      if (!pair) continue;
       const lhs = readTomlKeyPath(pair, 0, '=');
-      if (!lhs) continue;
+      if (!lhs) return { ok: false, keyPaths, stringValues };
       const fullPath = [...prefixSegments, ...lhs.segments];
       keyPaths.push(fullPath);
       const rhs = pair.slice(lhs.nextPos + 1).trim();
       const nested = inspectTomlComplexValue(rhs, fullPath);
+      if (!nested.ok) return { ok: false, keyPaths, stringValues };
       keyPaths.push(...nested.keyPaths);
       stringValues.push(...nested.stringValues);
     }
-    return { keyPaths, stringValues };
+    return { ok: true, keyPaths, stringValues };
   }
 
   if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
     const inner = trimmed.slice(1, -1).trim();
-    const items = splitTopLevelTomlList(inner) || [];
+    const items = inner ? splitTopLevelTomlList(inner) : [];
+    if (items === null) return { ok: false, keyPaths, stringValues };
     for (const item of items) {
-      if (!item) continue;
       const nested = inspectTomlComplexValue(item, prefixSegments);
+      if (!nested.ok) return { ok: false, keyPaths, stringValues };
       keyPaths.push(...nested.keyPaths);
       stringValues.push(...nested.stringValues);
     }
-    return { keyPaths, stringValues };
+    return { ok: true, keyPaths, stringValues };
   }
 
   const parsed = parseSimpleTomlValue(trimmed);
-  if (parsed.ok && typeof parsed.value === 'string') {
-    stringValues.push(parsed.value);
+  if (parsed.ok) {
+    if (typeof parsed.value === 'string') stringValues.push(parsed.value);
+    return { ok: true, keyPaths, stringValues };
   }
-  return { keyPaths, stringValues };
+  return { ok: false, keyPaths, stringValues };
 }
