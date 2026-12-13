@@ -10,6 +10,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import {
+  HARDCODED_HOME_PATH_RE,
+  advanceTomlMultilineState,
+  extractTomlInlineTableKeys,
+  isSensitiveKeyName,
+  parseTomlAssignmentLine,
+  parseTomlHeaderLine,
+  safeJsonErrorSummary,
+} from './privacy.mjs';
 
 const PRIVACY_RULES = [
   { label: 'Tailscale host IP (100.64.0.0/10)', re: /\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b(?!\/10\b)/ },
@@ -24,23 +33,31 @@ const PRIVACY_RULES = [
   { label: 'Hardcoded private workspace path', re: new RegExp('/root/' + 'project/') },
 ];
 
-const FORBIDDEN_CONFIG_JSON_KEYS = new Set([
-  'api_key',
-  'apikey',
-  'authorization',
-  'access_token',
-  'refresh_token',
-  'secret',
-  'password',
-  'bearer',
+const FORBIDDEN_MACHINE_JSON_KEYS = new Set([
   'trustedworkspaces',
   'hooks',
   'modelsettings',
+  'model',
   'url',
 ]);
 
-const FORBIDDEN_CONFIG_TOML_SECTIONS = /^\s*\[\s*(?:projects|hooks\.state|mcp_servers|tui|marketplaces|plugins)(?:\.|\]|\s)/;
-const HARDCODED_HOME_PATH_RE = /(?:^|[\s"'=:,])(?:\/root\/|\/home\/[A-Za-z0-9._-]+\/|\/Users\/[A-Za-z0-9._-]+\/)/;
+const FORBIDDEN_TOML_ROOT_SECTIONS = new Set([
+  'projects',
+  'mcp_servers',
+  'tui',
+  'marketplaces',
+  'plugins',
+]);
+
+function isForbiddenTomlSection(segments) {
+  if (!segments || segments.length === 0) return false;
+  const first = segments[0].toLowerCase();
+  if (FORBIDDEN_TOML_ROOT_SECTIONS.has(first)) return true;
+  if (first === 'hooks' && segments.length >= 2 && segments[1].toLowerCase() === 'state') {
+    return true;
+  }
+  return false;
+}
 
 const STALE_README_PATTERNS = [
   /已退役/,
@@ -124,7 +141,7 @@ export function lintConfigBaseFile(content, relPath) {
     try {
       parsed = JSON.parse(content);
     } catch (err) {
-      return [`${relPath}: invalid JSON (${err.message})`];
+      return [`${relPath}: ${safeJsonErrorSummary(err)}`];
     }
     const walk = (node, keyPath) => {
       if (Array.isArray(node)) {
@@ -134,8 +151,11 @@ export function lintConfigBaseFile(content, relPath) {
       if (node && typeof node === 'object') {
         for (const [k, v] of Object.entries(node)) {
           const nextPath = keyPath ? `${keyPath}.${k}` : k;
-          if (FORBIDDEN_CONFIG_JSON_KEYS.has(k.toLowerCase())) {
+          if (FORBIDDEN_MACHINE_JSON_KEYS.has(k.toLowerCase()) || isSensitiveKeyName(k)) {
             errors.push(`${relPath}: forbidden secret/machine-specific key '${nextPath}' in public base config`);
+          }
+          if (HARDCODED_HOME_PATH_RE.test(k)) {
+            errors.push(`${relPath}: hardcoded home path in key '${nextPath}'`);
           }
           walk(v, nextPath);
         }
@@ -151,17 +171,51 @@ export function lintConfigBaseFile(content, relPath) {
 
   if (relPath.endsWith('.toml')) {
     const lines = content.split(/\r?\n/);
+    let ml = { quote: null, bracketDepth: 0, braceDepth: 0 };
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
+      const inMultiline = ml.quote !== null || ml.bracketDepth > 0 || ml.braceDepth > 0;
+      if (inMultiline) {
+        if (HARDCODED_HOME_PATH_RE.test(line)) {
+          errors.push(`${relPath}:${i + 1}: hardcoded home path in public base config`);
+        }
+        ml = advanceTomlMultilineState(line, ml);
+        continue;
+      }
+
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#')) continue;
-      if (FORBIDDEN_CONFIG_TOML_SECTIONS.test(line)) {
-        errors.push(`${relPath}:${i + 1}: forbidden machine-specific/credential TOML section in public base config`);
+
+      const header = parseTomlHeaderLine(line);
+      if (header) {
+        if (isForbiddenTomlSection(header.segments)) {
+          errors.push(`${relPath}:${i + 1}: forbidden machine-specific/credential TOML section in public base config`);
+        }
+        if (header.segments.some((seg) => HARDCODED_HOME_PATH_RE.test(seg))) {
+          errors.push(`${relPath}:${i + 1}: hardcoded home path in public base config`);
+        }
+        continue;
       }
-      if (/^\s*(?:api_key|apiKey|token|secret|password|Authorization)\s*=/i.test(line)) {
-        errors.push(`${relPath}:${i + 1}: forbidden credential key in public base config`);
-      }
-      if (HARDCODED_HOME_PATH_RE.test(line)) {
+
+      const assign = parseTomlAssignmentLine(line);
+      if (assign) {
+        if (
+          assign.segments.some((seg) => isSensitiveKeyName(seg))
+          || extractTomlInlineTableKeys(assign.value).some((k) => isSensitiveKeyName(k))
+        ) {
+          errors.push(`${relPath}:${i + 1}: forbidden credential key in public base config`);
+        }
+        if (assign.segments.length === 1 && assign.segments[0] === 'model') {
+          errors.push(`${relPath}:${i + 1}: forbidden machine-specific key 'model' in public base config`);
+        }
+        if (
+          assign.segments.some((seg) => HARDCODED_HOME_PATH_RE.test(seg))
+          || HARDCODED_HOME_PATH_RE.test(assign.value)
+        ) {
+          errors.push(`${relPath}:${i + 1}: hardcoded home path in public base config`);
+        }
+        ml = advanceTomlMultilineState(assign.rawAfterEq, ml);
+      } else if (HARDCODED_HOME_PATH_RE.test(line)) {
         errors.push(`${relPath}:${i + 1}: hardcoded home path in public base config`);
       }
     }

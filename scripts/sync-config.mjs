@@ -6,31 +6,54 @@
  * Design goals:
  *  - Zero external dependencies (Node.js >= 20 ESM).
  *  - Safe by default: dry-run unless `--apply` is passed.
+ *  - Two-phase execution: validates all inputs, base files, overlays, and
+ *    target syntax/conflicts before writing a single byte to disk.
  *  - Lossless merge: preserves target-machine secrets, OAuth state, workspace
  *    trust lists, MCP credentials, Codex `[projects.*]` / `[hooks.state.*]`,
  *    and custom overrides.
- *  - Never prints secrets in dry-run diffs.
+ *  - Never prints secrets in dry-run diffs or parse error messages.
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import {
+  advanceTomlMultilineState,
+  isSensitiveKeyName,
+  parseTomlAssignmentLine,
+  parseTomlHeaderLine,
+  safeJsonErrorSummary,
+  sanitizeDisplayString,
+} from './privacy.mjs';
 
 export const ALL_TARGETS = ['claude', 'codex', 'agy', 'openviking'];
 
-const SENSITIVE_KEY_RE = /(?:api_?key|authorization|token|secret|password|bearer)/i;
 const SAFE_TOML_KEY_RE = /^[A-Za-z0-9_-]+$/;
-const SAFE_TOML_SECTION_RE = /^[A-Za-z0-9_.-]+$/;
+const SAFE_TOML_SECTION_RE = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
+const ALLOWED_LOCAL_TOP_KEYS = new Set(['claude', 'codex', 'agy', 'openviking']);
+const ALLOWED_LOCAL_AGY_KEYS = new Set(['settings', 'config']);
 
 function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
 
+function containsSensitiveKeys(node) {
+  if (Array.isArray(node)) return node.some((item) => containsSensitiveKeys(item));
+  if (!isPlainObject(node)) return false;
+  for (const [k, v] of Object.entries(node)) {
+    if (isSensitiveKeyName(k) || containsSensitiveKeys(v)) return true;
+  }
+  return false;
+}
+
 /**
  * Deep-merge `patch` into `target` without mutating either input:
  *  - Plain objects merge recursively (target keys absent from patch are kept).
- *  - Arrays deduplicate while preserving target order and appending new patch items.
+ *  - Arrays preserve existing `target` elements in order and append newly added
+ *    `patch` items deduplicated by JSON signature (duplicate entries within a
+ *    newly added patch array are also deduplicated).
  *  - Primitives overwrite target values.
  */
 export function mergeJson(target, patch) {
@@ -50,9 +73,15 @@ export function mergeJson(target, patch) {
     const out = isPlainObject(target) ? structuredClone(target) : {};
     for (const [key, value] of Object.entries(patch)) {
       if (value === undefined) continue;
-      out[key] = Object.prototype.hasOwnProperty.call(out, key)
-        ? mergeJson(out[key], value)
-        : structuredClone(value);
+      if (Object.prototype.hasOwnProperty.call(out, key)) {
+        out[key] = mergeJson(out[key], value);
+      } else if (Array.isArray(value)) {
+        out[key] = mergeJson([], value);
+      } else if (isPlainObject(value)) {
+        out[key] = mergeJson({}, value);
+      } else {
+        out[key] = structuredClone(value);
+      }
     }
     return out;
   }
@@ -60,17 +89,19 @@ export function mergeJson(target, patch) {
 }
 
 /**
- * Redact values under credential-like keys before displaying previews or diffs.
+ * Redact values under credential-like keys and credential-bearing strings before
+ * displaying previews or diffs.
  */
 export function redactJson(value) {
   if (Array.isArray(value)) return value.map(redactJson);
   if (isPlainObject(value)) {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      out[k] = SENSITIVE_KEY_RE.test(k) ? '<redacted>' : redactJson(v);
+      out[k] = isSensitiveKeyName(k) ? '<redacted>' : redactJson(v);
     }
     return out;
   }
+  if (typeof value === 'string') return sanitizeDisplayString(value);
   return value;
 }
 
@@ -87,44 +118,38 @@ export function formatTomlValue(value) {
   throw new Error(`Unsupported TOML value type: ${typeof value}`);
 }
 
-function stripInlineComment(raw) {
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
-    if (inDouble) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === '"') {
-        inDouble = false;
-      }
-      continue;
-    }
-    if (inSingle) {
-      if (ch === "'") inSingle = false;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-    } else if (ch === "'") {
-      inSingle = true;
-    } else if (ch === '#') {
-      return raw.slice(0, i).trim();
+function formatTomlForDisplay(key, rawValue) {
+  if (isSensitiveKeyName(key)) return '<redacted>';
+  const trimmed = String(rawValue || '').trim();
+  if (trimmed.startsWith('{')) return '<redacted-inline-table>';
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      const safe = sanitizeDisplayString(parsed);
+      return safe === parsed ? trimmed : JSON.stringify(safe);
+    } catch {
+      return '<redacted>';
     }
   }
-  return raw.trim();
+  const safe = sanitizeDisplayString(trimmed);
+  return safe === trimmed ? trimmed : '<redacted>';
 }
 
-function normalizeSectionHeader(raw) {
-  return raw.trim().replace(/\s*\.\s*/g, '.');
+function sectionKey(segments) {
+  return segments.join('.');
+}
+
+function segmentsEqual(a, b) {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+function segmentsStartWith(longer, prefix) {
+  return prefix.length <= longer.length && prefix.every((v, i) => longer[i] === v);
 }
 
 /**
- * Parse a flat base TOML file (root key=value and single-level [section] tables)
- * into Map<sectionName, Map<key, rawValue>>.
+ * Parse a flat base TOML file (root key=value and simple [section] tables)
+ * into Map<sectionName, Map<key, rawValue>>. Error messages never echo raw text.
  */
 export function parseBaseToml(text) {
   const sections = new Map();
@@ -140,30 +165,33 @@ export function parseBaseToml(text) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
 
-    if (/^\[\[/.test(trimmed)) {
-      throw new Error(`Unsupported array-of-tables in base TOML at line ${i + 1}: ${trimmed}`);
-    }
-    const secMatch = trimmed.match(/^\[([^\[\]]+)\]\s*(?:#.*)?$/);
-    if (secMatch) {
-      const sec = normalizeSectionHeader(secMatch[1]);
+    const header = parseTomlHeaderLine(line);
+    if (header) {
+      if (header.isArrayTable) {
+        throw new Error(`Unsupported array-of-tables in base TOML at line ${i + 1}`);
+      }
+      const sec = sectionKey(header.segments);
       if (!SAFE_TOML_SECTION_RE.test(sec)) {
-        throw new Error(`Unsupported TOML section name at line ${i + 1}: ${sec}`);
+        throw new Error(`Unsupported TOML section name at line ${i + 1}`);
       }
       current = sec;
       ensure(current);
       continue;
     }
 
-    const kvMatch = line.match(/^\s*([A-Za-z0-9_-]+)\s*=\s*(.+)$/);
-    if (!kvMatch) {
-      throw new Error(`Unsupported syntax in base TOML at line ${i + 1}: ${line}`);
+    const assign = parseTomlAssignmentLine(line);
+    if (!assign || assign.segments.length !== 1 || !SAFE_TOML_KEY_RE.test(assign.segments[0])) {
+      throw new Error(`Unsupported syntax in base TOML at line ${i + 1}`);
     }
-    const [, key, rawRest] = kvMatch;
-    const rawVal = stripInlineComment(rawRest);
+    const rawVal = assign.value;
     if (!rawVal || rawVal.startsWith('"""') || rawVal.startsWith("'''")) {
       throw new Error(`Multiline or empty TOML value not supported at line ${i + 1}`);
     }
-    ensure(current).set(key, rawVal);
+    const ml = advanceTomlMultilineState(assign.rawAfterEq, { quote: null, bracketDepth: 0, braceDepth: 0 });
+    if (ml.quote !== null || ml.bracketDepth > 0 || ml.braceDepth > 0) {
+      throw new Error(`Multiline TOML value not supported in base TOML at line ${i + 1}`);
+    }
+    ensure(current).set(assign.segments[0], rawVal);
   }
   return sections;
 }
@@ -174,12 +202,15 @@ export function parseBaseToml(text) {
  */
 export function codexOverlayToSections(overlay) {
   const sections = new Map();
-  if (!isPlainObject(overlay)) return sections;
+  if (overlay === undefined) return sections;
+  if (!isPlainObject(overlay)) {
+    throw new Error('Invalid codex local overlay: expected JSON object');
+  }
   for (const [secKey, entries] of Object.entries(overlay)) {
     if (!isPlainObject(entries)) {
       throw new Error(`Invalid codex local overlay section '${secKey}': expected object`);
     }
-    const secName = secKey === 'root' || secKey === '' ? '' : normalizeSectionHeader(secKey);
+    const secName = secKey === 'root' || secKey === '' ? '' : secKey.trim().replace(/\s*\.\s*/g, '.');
     if (secName && !SAFE_TOML_SECTION_RE.test(secName)) {
       throw new Error(`Invalid codex local overlay section name '${secKey}'`);
     }
@@ -210,96 +241,195 @@ function combineTomlSections(baseSections, overlaySections) {
 
 function splitTomlBlocks(existingText) {
   if (!existingText) {
-    return [{ section: '', isArrayTable: false, headerLine: null, lines: [] }];
+    return [{ section: '', segments: [], isArrayTable: false, headerLine: null, entries: [] }];
   }
   const rawLines = existingText.replace(/\r\n/g, '\n').split('\n');
-  // Drop single trailing empty element produced by final newline so line indices stay clean.
   if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') {
     rawLines.pop();
   }
 
-  const blocks = [{ section: '', isArrayTable: false, headerLine: null, lines: [] }];
-  for (const line of rawLines) {
-    const trimmed = line.trim();
-    if (/^\[\[.+?\]\]\s*(?:#.*)?$/.test(trimmed)) {
-      blocks.push({ section: null, isArrayTable: true, headerLine: line, lines: [] });
+  const blocks = [{ section: '', segments: [], isArrayTable: false, headerLine: null, entries: [] }];
+  let ml = { quote: null, bracketDepth: 0, braceDepth: 0 };
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    const inMultiline = ml.quote !== null || ml.bracketDepth > 0 || ml.braceDepth > 0;
+    if (inMultiline) {
+      blocks[blocks.length - 1].entries.push({ line, continuation: true, assign: null, multilineStart: false });
+      ml = advanceTomlMultilineState(line, ml);
       continue;
     }
-    const secMatch = trimmed.match(/^\[([^\[\]]+)\]\s*(?:#.*)?$/);
-    if (secMatch) {
+
+    const header = parseTomlHeaderLine(line);
+    if (header) {
       blocks.push({
-        section: normalizeSectionHeader(secMatch[1]),
-        isArrayTable: false,
+        section: header.isArrayTable ? null : sectionKey(header.segments),
+        segments: header.segments,
+        isArrayTable: header.isArrayTable,
         headerLine: line,
-        lines: [],
+        entries: [],
       });
       continue;
     }
-    blocks[blocks.length - 1].lines.push(line);
+
+    const assign = parseTomlAssignmentLine(line);
+    if (assign) {
+      const nextMl = advanceTomlMultilineState(assign.rawAfterEq, ml);
+      const multilineStart = nextMl.quote !== null || nextMl.bracketDepth > 0 || nextMl.braceDepth > 0;
+      blocks[blocks.length - 1].entries.push({ line, continuation: false, assign, multilineStart });
+      ml = nextMl;
+      continue;
+    }
+
+    blocks[blocks.length - 1].entries.push({ line, continuation: false, assign: null, multilineStart: false });
   }
+
   return blocks;
 }
 
+function assertNoTomlScopeConflicts(blocks, patchSections) {
+  for (const [secName, kv] of patchSections.entries()) {
+    if (kv.size === 0) continue;
+    const secSegments = secName ? secName.split('.') : [];
+
+    // 1. If targeting a named section [a.b], reject dotted keys or inline tables
+    //    that already define `a.b` or a descendant inside a parent table.
+    if (secSegments.length > 0) {
+      for (const b of blocks) {
+        if (b.isArrayTable) continue;
+        if (!segmentsStartWith(secSegments, b.segments) || b.segments.length >= secSegments.length) continue;
+        const relSec = secSegments.slice(b.segments.length);
+        for (const ent of b.entries) {
+          if (!ent.assign) continue;
+          const ks = ent.assign.segments;
+          if (segmentsStartWith(ks, relSec) || segmentsStartWith(relSec, ks)) {
+            throw new Error(
+              `TOML conflict: existing assignment for '${[...b.segments, ...ks].join('.')}' conflicts with section '[${secName}]'`,
+            );
+          }
+        }
+      }
+    }
+
+    // 2. For each key we want to write at [...secSegments, key], reject:
+    //    - an existing table [ ...secSegments, key ] or subtable [ ...secSegments, key, ... ]
+    //      (e.g. `[approval_policy.granular]` vs scalar `approval_policy = "on-request"`)
+    //    - an existing dotted key `key.sub = ...` in the same table
+    for (const key of kv.keys()) {
+      const fullPath = [...secSegments, key];
+      for (const b of blocks) {
+        if (b.segments.length > 0 && segmentsStartWith(b.segments, fullPath)) {
+          throw new Error(
+            `TOML conflict: existing table '[${b.segments.join('.')}]' conflicts with scalar key '${fullPath.join('.')}'`,
+          );
+        }
+        if (!b.isArrayTable && segmentsEqual(b.segments, secSegments)) {
+          for (const ent of b.entries) {
+            if (!ent.assign) continue;
+            const ks = ent.assign.segments;
+            if (ks.length > 1 && ks[0] === key) {
+              throw new Error(
+                `TOML conflict: existing dotted key '${[...secSegments, ...ks].join('.')}' conflicts with '${fullPath.join('.')}'`,
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 /**
- * Losslessly merge `patchSections` into `existingText`:
+ * Losslessly merge `baseText` (plus optional `overlaySections`) into `existingText`:
  *  - Root keys stay before the first [table].
- *  - Existing keys in matching sections are updated in place only when their value differs.
- *  - Missing keys are inserted before trailing blank lines of their section.
- *  - Missing sections are appended at the end of the file.
- *  - Unmentioned keys, comments, `[projects.*]`, `[hooks.state.*]`, `[mcp_servers.*]` remain untouched.
+ *  - Existing keys (including quoted equivalents like `"approval_policy"`) are
+ *    updated in place only when their value differs, preserving trailing comments.
+ *  - Rejects conflicting TOML scopes (subtables, dotted keys, inline tables,
+ *    multiline values) rather than emitting corrupt TOML.
+ *  - Unmentioned keys, comments, `[projects.*]`, `[hooks.state.*]`,
+ *    `[mcp_servers.*]`, and `[[array]]` remain untouched.
  */
 export function mergeCodexToml(existingText, baseText, overlaySections = new Map()) {
   const patchSections = combineTomlSections(parseBaseToml(baseText), overlaySections);
   const blocks = splitTomlBlocks(existingText);
+  assertNoTomlScopeConflicts(blocks, patchSections);
+
   const changes = [];
+  let rootChanged = false;
 
   for (const [section, entries] of patchSections.entries()) {
     if (entries.size === 0) continue;
-    let block = blocks.find((b) => !b.isArrayTable && b.section === section);
+    const secSegments = section ? section.split('.') : [];
+    const matchingBlocks = blocks.filter((b) => !b.isArrayTable && segmentsEqual(b.segments, secSegments));
+
+    if (matchingBlocks.length > 1) {
+      throw new Error(`TOML conflict: duplicate section '[${section}]' found in existing config`);
+    }
+
+    let block = matchingBlocks[0];
     if (!block) {
       block = {
         section,
+        segments: secSegments,
         isArrayTable: false,
         headerLine: `[${section}]`,
-        lines: [],
+        entries: [],
       };
-      // Ensure blank line separator before newly appended section when file has content.
       const prev = blocks[blocks.length - 1];
-      if (prev && (prev.headerLine !== null || prev.lines.length > 0)) {
-        if (prev.lines.length === 0 || prev.lines[prev.lines.length - 1].trim() !== '') {
-          prev.lines.push('');
+      if (prev && (prev.headerLine !== null || prev.entries.length > 0)) {
+        if (prev.entries.length === 0 || prev.entries[prev.entries.length - 1].line.trim() !== '') {
+          prev.entries.push({ line: '', continuation: false, assign: null, multilineStart: false });
         }
       }
       blocks.push(block);
     }
 
     for (const [key, desiredVal] of entries.entries()) {
-      const keyRe = new RegExp(`^(\\s*)${key}\\s*=\\s*(.+)$`);
-      const idx = block.lines.findIndex((l) => {
-        const t = l.trim();
-        return t && !t.startsWith('#') && keyRe.test(l);
-      });
+      const idx = block.entries.findIndex(
+        (ent) => ent.assign && ent.assign.segments.length === 1 && ent.assign.segments[0] === key,
+      );
 
       const scopeLabel = section ? `[${section}].${key}` : key;
-      const safeDesired = SENSITIVE_KEY_RE.test(key) ? '<redacted>' : desiredVal;
+      const safeDesired = formatTomlForDisplay(key, desiredVal);
 
       if (idx >= 0) {
-        const m = block.lines[idx].match(keyRe);
-        const indent = m[1] || '';
-        const currentVal = stripInlineComment(m[2]);
-        if (currentVal !== desiredVal) {
-          const safeCurrent = SENSITIVE_KEY_RE.test(key) ? '<redacted>' : currentVal;
-          block.lines[idx] = `${indent}${key} = ${desiredVal}`;
+        const ent = block.entries[idx];
+        const isMultilineOrComplex =
+          ent.multilineStart
+          || ent.assign.value.startsWith('"""')
+          || ent.assign.value.startsWith("'''");
+
+        if (isMultilineOrComplex) {
+          throw new Error(
+            `TOML conflict: existing multiline value for '${scopeLabel}' cannot be safely updated in place`,
+          );
+        }
+        if (ent.assign.value.startsWith('{') && !desiredVal.startsWith('{')) {
+          throw new Error(
+            `TOML conflict: existing inline table for '${scopeLabel}' conflicts with scalar update`,
+          );
+        }
+
+        if (ent.assign.value !== desiredVal) {
+          const safeCurrent = formatTomlForDisplay(key, ent.assign.value);
+          ent.line = `${ent.assign.indent}${ent.assign.rawKey} = ${desiredVal}${ent.assign.trailing}`;
+          ent.assign = { ...ent.assign, value: desiredVal };
           changes.push(`~ ${scopeLabel}: ${safeCurrent} -> ${safeDesired}`);
+          if (!section) rootChanged = true;
         }
       } else {
-        // Insert before trailing blank lines inside the block so spacing stays tidy.
-        let insertAt = block.lines.length;
-        while (insertAt > 0 && block.lines[insertAt - 1].trim() === '') {
+        let insertAt = block.entries.length;
+        while (insertAt > 0 && block.entries[insertAt - 1].line.trim() === '') {
           insertAt--;
         }
-        block.lines.splice(insertAt, 0, `${key} = ${desiredVal}`);
+        block.entries.splice(insertAt, 0, {
+          line: `${key} = ${desiredVal}`,
+          continuation: false,
+          assign: { indent: '', segments: [key], rawKey: key, value: desiredVal, trailing: '' },
+          multilineStart: false,
+        });
         changes.push(`+ ${scopeLabel} = ${safeDesired}`);
+        if (!section) rootChanged = true;
       }
     }
   }
@@ -308,20 +438,19 @@ export function mergeCodexToml(existingText, baseText, overlaySections = new Map
     return { content: existingText, changed: false, changes: [] };
   }
 
-  // Keep a clean blank line between root keys and first table when root keys changed and another table exists.
   if (
-    blocks.length > 1
-    && blocks[0].lines.length > 0
-    && blocks[0].lines[blocks[0].lines.length - 1].trim() !== ''
-    && changes.some((c) => !c.includes('['))
+    rootChanged
+    && blocks.length > 1
+    && blocks[0].entries.length > 0
+    && blocks[0].entries[blocks[0].entries.length - 1].line.trim() !== ''
   ) {
-    blocks[0].lines.push('');
+    blocks[0].entries.push({ line: '', continuation: false, assign: null, multilineStart: false });
   }
 
   const outLines = [];
   for (const b of blocks) {
     if (b.headerLine !== null) outLines.push(b.headerLine);
-    outLines.push(...b.lines);
+    for (const ent of b.entries) outLines.push(ent.line);
   }
   const content = outLines.length > 0 ? `${outLines.join('\n')}\n` : '';
   return { content, changed: content !== existingText, changes };
@@ -340,7 +469,7 @@ function summarizeJsonDiff(before, after, prefix = '') {
     const bv = beforeObj[k];
     const av = afterObj[k];
 
-    if (SENSITIVE_KEY_RE.test(k)) {
+    if (isSensitiveKeyName(k)) {
       if (JSON.stringify(bv) !== JSON.stringify(av)) {
         changes.push(`~ ${label}: <redacted>`);
       }
@@ -368,51 +497,206 @@ function summarizeJsonDiff(before, after, prefix = '') {
   return changes;
 }
 
-function readJsonFileStrict(filePath) {
-  if (!fs.existsSync(filePath)) return { exists: false, data: {}, raw: '' };
+function assertNotSymlink(filePath) {
+  let lstat;
+  try {
+    lstat = fs.lstatSync(filePath);
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+  if (lstat.isSymbolicLink()) {
+    throw new Error(`Refusing to overwrite symlink at ${filePath}; manage symlink targets directly`);
+  }
+  if (!lstat.isFile()) {
+    throw new Error(`Refusing to overwrite non-regular file at ${filePath}`);
+  }
+  return lstat;
+}
+
+function readJsonFileStrict(filePath, { allowEmpty = true } = {}) {
+  const lstat = assertNotSymlink(filePath);
+  if (!lstat) return { exists: false, data: {}, raw: '', mode: null };
   const raw = fs.readFileSync(filePath, 'utf8');
-  if (!raw.trim()) return { exists: true, data: {}, raw };
+  if (!raw.trim()) {
+    if (!allowEmpty) {
+      throw new Error(`Target file at ${filePath} is empty; configure it before syncing`);
+    }
+    return { exists: true, data: {}, raw, mode: lstat.mode & 0o777 };
+  }
   try {
     const parsed = JSON.parse(raw);
     if (!isPlainObject(parsed)) {
       throw new Error('root value must be a JSON object');
     }
-    return { exists: true, data: parsed, raw };
+    return { exists: true, data: parsed, raw, mode: lstat.mode & 0o777 };
   } catch (err) {
-    throw new Error(`Failed to parse JSON at ${filePath}: ${err.message}`);
+    if (err.message === 'root value must be a JSON object') {
+      throw new Error(`Failed to parse JSON at ${filePath}: root value must be a JSON object`);
+    }
+    throw new Error(`Failed to parse JSON at ${filePath}: ${safeJsonErrorSummary(err)}`);
   }
+}
+
+function readRequiredBaseJson(filePath) {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Required base config not found: ${filePath}`);
+  }
+  return readJsonFileStrict(filePath, { allowEmpty: false }).data;
+}
+
+function readRequiredBaseToml(filePath) {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Required base config not found: ${filePath}`);
+  }
+  return fs.readFileSync(filePath, 'utf8');
+}
+
+/**
+ * Validate the `--local` overlay JSON structure up front so a mistyped section
+ * (e.g. `"claude": []`) can never corrupt or replace a target config object.
+ */
+export function validateLocalOverlay(overlay) {
+  if (!isPlainObject(overlay)) {
+    throw new Error('Invalid local overlay: root value must be a JSON object');
+  }
+  for (const key of Object.keys(overlay)) {
+    if (!ALLOWED_LOCAL_TOP_KEYS.has(key)) {
+      throw new Error(`Unknown key '${key}' in local overlay; allowed: ${[...ALLOWED_LOCAL_TOP_KEYS].join(', ')}`);
+    }
+  }
+  if (overlay.claude !== undefined && !isPlainObject(overlay.claude)) {
+    throw new Error("Invalid local overlay: 'claude' must be a JSON object");
+  }
+  if (overlay.codex !== undefined) {
+    // Also validates nested section shapes & values early
+    codexOverlayToSections(overlay.codex);
+  }
+  if (overlay.agy !== undefined) {
+    if (!isPlainObject(overlay.agy)) {
+      throw new Error("Invalid local overlay: 'agy' must be a JSON object");
+    }
+    for (const k of Object.keys(overlay.agy)) {
+      if (!ALLOWED_LOCAL_AGY_KEYS.has(k)) {
+        throw new Error(`Unknown key 'agy.${k}' in local overlay; allowed: settings, config`);
+      }
+      if (overlay.agy[k] !== undefined && !isPlainObject(overlay.agy[k])) {
+        throw new Error(`Invalid local overlay: 'agy.${k}' must be a JSON object`);
+      }
+    }
+  }
+  if (overlay.openviking !== undefined) {
+    if (!isPlainObject(overlay.openviking)) {
+      throw new Error("Invalid local overlay: 'openviking' must be a JSON object");
+    }
+    if (isPlainObject(overlay.openviking.plugin)) {
+      throw new Error(
+        "Invalid local overlay: 'openviking' maps directly to the 'plugin' section; do not wrap it in an extra 'plugin' key",
+      );
+    }
+  }
+}
+
+function createSecureBackup(filePath, backupMode) {
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  const rawBytes = fs.readFileSync(filePath);
+  const stamp = Date.now();
+
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const suffix = attempt === 0 ? `${stamp}` : `${stamp}-${crypto.randomBytes(3).toString('hex')}`;
+    const bakPath = path.join(dir, `${base}.bak-${suffix}`);
+    let fd = null;
+    try {
+      fd = fs.openSync(
+        bakPath,
+        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
+        backupMode,
+      );
+      fs.writeFileSync(fd, rawBytes);
+      fs.closeSync(fd);
+      fd = null;
+      fs.chmodSync(bakPath, backupMode);
+      return bakPath;
+    } catch (err) {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch {}
+      }
+      if (err.code === 'EEXIST') continue;
+      try { fs.unlinkSync(bakPath); } catch {}
+      throw err;
+    }
+  }
+  throw new Error(`Unable to create unique backup file for ${filePath}`);
 }
 
 function writeFileAtomic(filePath, content, { mode, backup = false } = {}) {
+  const existingStat = assertNotSymlink(filePath);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  let resolvedMode = mode;
-  if (fs.existsSync(filePath)) {
-    const stat = fs.statSync(filePath);
-    if (resolvedMode === undefined) resolvedMode = stat.mode & 0o777;
-    if (backup) {
-      const bakPath = `${filePath}.bak-${Date.now()}`;
-      fs.copyFileSync(filePath, bakPath);
-      if (mode !== undefined) fs.chmodSync(bakPath, mode);
-    }
-  }
-  if (resolvedMode === undefined) resolvedMode = 0o644;
 
-  const tmpPath = path.join(
-    path.dirname(filePath),
-    `.${path.basename(filePath)}.tmp-${process.pid}-${Date.now()}`,
-  );
-  const fd = fs.openSync(tmpPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC, resolvedMode);
-  try {
-    fs.writeFileSync(fd, content, 'utf8');
-  } finally {
-    fs.closeSync(fd);
+  const resolvedMode = mode !== undefined ? mode : (existingStat ? existingStat.mode & 0o777 : 0o644);
+  if (existingStat && backup) {
+    createSecureBackup(filePath, resolvedMode);
   }
-  fs.renameSync(tmpPath, filePath);
-  fs.chmodSync(filePath, resolvedMode);
+
+  let tmpPath = null;
+  let fd = null;
+  try {
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const candidate = path.join(
+        path.dirname(filePath),
+        `.${path.basename(filePath)}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`,
+      );
+      try {
+        fd = fs.openSync(
+          candidate,
+          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
+          resolvedMode,
+        );
+        tmpPath = candidate;
+        break;
+      } catch (err) {
+        if (err.code === 'EEXIST') continue;
+        throw err;
+      }
+    }
+    if (fd === null || tmpPath === null) {
+      throw new Error(`Unable to allocate temporary file for ${filePath}`);
+    }
+
+    fs.writeFileSync(fd, content, 'utf8');
+    fs.closeSync(fd);
+    fd = null;
+    fs.chmodSync(tmpPath, resolvedMode);
+    fs.renameSync(tmpPath, filePath);
+    tmpPath = null;
+    fs.chmodSync(filePath, resolvedMode);
+  } catch (err) {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    if (tmpPath !== null) {
+      try { fs.unlinkSync(tmpPath); } catch {}
+    }
+    throw err;
+  }
 }
 
-function syncJsonTarget({ name, targetPath, baseData, localOverlay, apply, backup, mode, wrapKey = null, requireExisting = false }) {
-  const existing = readJsonFileStrict(targetPath);
+function formatOctalMode(mode) {
+  return `0${(mode & 0o777).toString(8).padStart(3, '0')}`;
+}
+
+function planJsonTarget({
+  name,
+  targetPath,
+  baseData,
+  localOverlay,
+  backup,
+  requiredMode = null,
+  wrapKey = null,
+  requireExisting = false,
+}) {
+  const existing = readJsonFileStrict(targetPath, { allowEmpty: !requireExisting });
   if (requireExisting && !existing.exists) {
     return {
       name,
@@ -420,6 +704,8 @@ function syncJsonTarget({ name, targetPath, baseData, localOverlay, apply, backu
       status: 'skipped',
       reason: 'target file does not exist (configure credentials first)',
       changes: [],
+      changed: false,
+      action: 'skip',
     };
   }
 
@@ -431,46 +717,107 @@ function syncJsonTarget({ name, targetPath, baseData, localOverlay, apply, backu
       }
     : mergeJson(existing.data, combinedPatch);
 
+  if (!isPlainObject(merged)) {
+    throw new Error(`Refusing to write non-object JSON root for target '${name}'`);
+  }
+
+  const effectiveMode = requiredMode !== null
+    ? requiredMode
+    : (containsSensitiveKeys(merged) ? 0o600 : null);
+
   const changes = wrapKey
     ? summarizeJsonDiff(existing.data[wrapKey] || {}, merged[wrapKey], wrapKey)
     : summarizeJsonDiff(existing.data, merged);
 
-  const nextRaw = `${JSON.stringify(merged, null, 2)}\n`;
-  const changed = changes.length > 0 || (!existing.exists && apply);
+  const modeNeedsTightening =
+    existing.exists
+    && effectiveMode !== null
+    && existing.mode !== null
+    && (existing.mode & 0o077) !== 0
+    && effectiveMode === 0o600;
 
-  if (changes.length > 0 && apply) {
-    writeFileAtomic(targetPath, nextRaw, { mode, backup });
-  } else if (!existing.exists && apply) {
-    writeFileAtomic(targetPath, nextRaw, { mode, backup });
+  if (modeNeedsTightening) {
+    changes.push(`~ mode: ${formatOctalMode(existing.mode)} -> ${formatOctalMode(effectiveMode)}`);
   }
+
+  const contentChanged = !existing.exists || changes.length > (modeNeedsTightening ? 1 : 0);
+  const changed = contentChanged || modeNeedsTightening;
+
+  let action = 'none';
+  if (contentChanged) action = 'write';
+  else if (modeNeedsTightening) action = 'chmod';
 
   return {
     name,
     targetPath,
-    status: changes.length > 0 ? (apply ? 'updated' : 'would-update') : 'unchanged',
     changes,
     changed,
+    action,
+    content: `${JSON.stringify(merged, null, 2)}\n`,
+    mode: effectiveMode !== null ? effectiveMode : undefined,
+    backup,
   };
 }
 
-function syncCodexTarget({ targetPath, baseTomlPath, localOverlay, apply, backup }) {
-  const baseText = fs.readFileSync(baseTomlPath, 'utf8');
-  const exists = fs.existsSync(targetPath);
+function planCodexTarget({ targetPath, baseTomlPath, localOverlay, backup }) {
+  const baseText = readRequiredBaseToml(baseTomlPath);
+  const existingStat = assertNotSymlink(targetPath);
+  const exists = Boolean(existingStat);
+  const existingMode = existingStat ? existingStat.mode & 0o777 : null;
   const existingText = exists ? fs.readFileSync(targetPath, 'utf8') : '';
   const overlaySections = localOverlay ? codexOverlayToSections(localOverlay) : new Map();
-  const { content, changed, changes } = mergeCodexToml(existingText, baseText, overlaySections);
+  const { content, changed: contentChanged, changes } = mergeCodexToml(existingText, baseText, overlaySections);
 
-  if (changed && apply) {
-    writeFileAtomic(targetPath, content, { mode: exists ? undefined : 0o600, backup });
+  const requiredMode = 0o600;
+  const modeNeedsTightening = exists && existingMode !== null && (existingMode & 0o077) !== 0;
+  if (modeNeedsTightening) {
+    changes.push(`~ mode: ${formatOctalMode(existingMode)} -> ${formatOctalMode(requiredMode)}`);
   }
+
+  const changed = contentChanged || modeNeedsTightening;
+  let action = 'none';
+  if (contentChanged) action = 'write';
+  else if (modeNeedsTightening) action = 'chmod';
 
   return {
     name: 'codex',
     targetPath,
-    status: changed ? (apply ? 'updated' : 'would-update') : 'unchanged',
     changes,
     changed,
+    action,
+    content,
+    mode: requiredMode,
+    backup,
   };
+}
+
+function isClaudeOvPluginInstalled(home) {
+  const installedPath = path.join(home, '.claude', 'plugins', 'installed_plugins.json');
+  if (!fs.existsSync(installedPath)) return false;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(installedPath, 'utf8'));
+    return Boolean(
+      isPlainObject(parsed?.plugins)
+      && Object.prototype.hasOwnProperty.call(parsed.plugins, 'openviking-memory@openviking'),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isCodexOvPluginInstalled(home) {
+  const codexCfg = path.join(home, '.codex', 'config.toml');
+  if (!fs.existsSync(codexCfg)) return false;
+  const blocks = splitTomlBlocks(fs.readFileSync(codexCfg, 'utf8'));
+  const pluginBlock = blocks.find(
+    (b) => !b.isArrayTable && segmentsEqual(b.segments, ['plugins', 'openviking-memory@openviking']),
+  );
+  if (!pluginBlock) return false;
+  const enabledEnt = pluginBlock.entries.find(
+    (e) => e.assign && e.assign.segments.length === 1 && e.assign.segments[0] === 'enabled',
+  );
+  if (enabledEnt && enabledEnt.assign.value === 'false') return false;
+  return true;
 }
 
 function commandExists(cmd) {
@@ -506,8 +853,7 @@ export function planHookSyncCommands({ targets, home, hasCmd = commandExists }) 
   }
 
   if (targets.includes('claude') && hasCmd('claude')) {
-    const installedPath = path.join(home, '.claude', 'plugins', 'installed_plugins.json');
-    if (fs.existsSync(installedPath) && fs.readFileSync(installedPath, 'utf8').includes('openviking-memory@openviking')) {
+    if (isClaudeOvPluginInstalled(home)) {
       actions.push({
         label: 'claude OV marketplace update',
         cmd: 'claude',
@@ -524,8 +870,7 @@ export function planHookSyncCommands({ targets, home, hasCmd = commandExists }) 
   }
 
   if (targets.includes('codex') && hasCmd('codex')) {
-    const codexCfg = path.join(home, '.codex', 'config.toml');
-    if (fs.existsSync(codexCfg) && fs.readFileSync(codexCfg, 'utf8').includes('openviking-memory@openviking')) {
+    if (isCodexOvPluginInstalled(home)) {
       actions.push({
         label: 'codex OV marketplace upgrade',
         cmd: 'codex',
@@ -553,106 +898,162 @@ export function syncConfigs({
   localPath = null,
   syncHooks = false,
   hasCmd = commandExists,
-  execCmd = (cmd, args) => execFileSync(cmd, args, { stdio: 'inherit' }),
+  execCmd = null,
 } = {}) {
+  if (!Array.isArray(targets) || targets.length === 0) {
+    throw new Error(`At least one target is required. Allowed: ${ALL_TARGETS.join(', ')}`);
+  }
   const unknown = targets.filter((t) => !ALL_TARGETS.includes(t));
   if (unknown.length > 0) {
     throw new Error(`Unknown target(s): ${unknown.join(', ')}. Allowed: ${ALL_TARGETS.join(', ')}`);
   }
 
+  const usingDefaultExec = execCmd === null;
+  const runCmd = execCmd || ((cmd, args) => execFileSync(cmd, args, { stdio: 'inherit' }));
+  if (syncHooks && apply && usingDefaultExec && path.resolve(home) !== path.resolve(os.homedir())) {
+    throw new Error(
+      `Refusing to run --sync-hooks with a non-default --home (${home}); external CLIs modify the active user's HOME. Run --sync-hooks without --home.`,
+    );
+  }
+
+  // ── Phase 1: Validate all inputs & build complete plan (zero disk writes) ──
   let localOverlay = {};
   if (localPath) {
-    const parsedLocal = readJsonFileStrict(localPath);
+    const parsedLocal = readJsonFileStrict(localPath, { allowEmpty: false });
     if (!parsedLocal.exists) {
       throw new Error(`Local overlay file not found: ${localPath}`);
     }
+    validateLocalOverlay(parsedLocal.data);
     localOverlay = parsedLocal.data;
   }
 
-  const results = [];
+  const plans = [];
 
   if (targets.includes('claude')) {
-    const baseData = readJsonFileStrict(path.join(repoRoot, 'config', 'claude', 'settings.base.json')).data;
-    results.push(
-      syncJsonTarget({
+    const baseData = readRequiredBaseJson(path.join(repoRoot, 'config', 'claude', 'settings.base.json'));
+    plans.push(
+      planJsonTarget({
         name: 'claude',
         targetPath: path.join(home, '.claude', 'settings.json'),
         baseData,
         localOverlay: localOverlay.claude,
-        apply,
         backup,
       }),
     );
   }
 
   if (targets.includes('codex')) {
-    results.push(
-      syncCodexTarget({
+    plans.push(
+      planCodexTarget({
         targetPath: path.join(home, '.codex', 'config.toml'),
         baseTomlPath: path.join(repoRoot, 'config', 'codex', 'base.toml'),
         localOverlay: localOverlay.codex,
-        apply,
         backup,
       }),
     );
   }
 
   if (targets.includes('agy')) {
-    const agySettingsBase = readJsonFileStrict(path.join(repoRoot, 'config', 'agy', 'settings.base.json')).data;
-    results.push(
-      syncJsonTarget({
+    const agySettingsBase = readRequiredBaseJson(path.join(repoRoot, 'config', 'agy', 'settings.base.json'));
+    plans.push(
+      planJsonTarget({
         name: 'agy:settings',
         targetPath: path.join(home, '.gemini', 'antigravity-cli', 'settings.json'),
         baseData: agySettingsBase,
         localOverlay: localOverlay.agy?.settings,
-        apply,
         backup,
-        mode: 0o600,
+        requiredMode: 0o600,
       }),
     );
 
-    const agyConfigBase = readJsonFileStrict(path.join(repoRoot, 'config', 'agy', 'config.base.json')).data;
-    results.push(
-      syncJsonTarget({
+    const agyConfigBase = readRequiredBaseJson(path.join(repoRoot, 'config', 'agy', 'config.base.json'));
+    plans.push(
+      planJsonTarget({
         name: 'agy:config',
         targetPath: path.join(home, '.gemini', 'config', 'config.json'),
         baseData: agyConfigBase,
         localOverlay: localOverlay.agy?.config,
-        apply,
         backup,
-        mode: 0o600,
+        requiredMode: 0o600,
       }),
     );
   }
 
   if (targets.includes('openviking')) {
-    const ovPluginBase = readJsonFileStrict(path.join(repoRoot, 'config', 'openviking', 'plugin.base.json')).data;
-    results.push(
-      syncJsonTarget({
+    const ovPluginBase = readRequiredBaseJson(path.join(repoRoot, 'config', 'openviking', 'plugin.base.json'));
+    plans.push(
+      planJsonTarget({
         name: 'openviking',
         targetPath: path.join(home, '.openviking', 'ovcli.conf'),
         baseData: ovPluginBase,
         localOverlay: localOverlay.openviking,
-        apply,
         backup,
-        mode: 0o600,
+        requiredMode: 0o600,
         wrapKey: 'plugin',
         requireExisting: true,
       }),
     );
   }
 
-  let hookPlan = null;
-  if (syncHooks) {
-    hookPlan = planHookSyncCommands({ targets, home, hasCmd });
-    if (apply) {
+  const hookPlan = syncHooks ? planHookSyncCommands({ targets, home, hasCmd }) : null;
+
+  // ── Phase 2: Execute writes only after all preflight checks succeeded ──
+  const results = [];
+  const writtenTargets = [];
+  try {
+    for (const plan of plans) {
+      if (plan.action === 'skip') {
+        results.push({
+          name: plan.name,
+          targetPath: plan.targetPath,
+          status: 'skipped',
+          reason: plan.reason,
+          changes: [],
+          changed: false,
+        });
+        continue;
+      }
+
+      if (apply) {
+        if (plan.action === 'write') {
+          writeFileAtomic(plan.targetPath, plan.content, { mode: plan.mode, backup: plan.backup });
+          writtenTargets.push(plan.name);
+        } else if (plan.action === 'chmod') {
+          fs.chmodSync(plan.targetPath, plan.mode);
+          writtenTargets.push(plan.name);
+        }
+      }
+
+      results.push({
+        name: plan.name,
+        targetPath: plan.targetPath,
+        status: plan.changed ? (apply ? 'updated' : 'would-update') : 'unchanged',
+        changes: plan.changes,
+        changed: plan.changed,
+      });
+    }
+
+    if (hookPlan && apply) {
       for (const action of hookPlan.actions) {
-        execCmd(action.cmd, action.args);
+        runCmd(action.cmd, action.args);
       }
     }
+  } catch (err) {
+    if (writtenTargets.length > 0) {
+      throw new Error(`${err.message} (already updated before failure: ${writtenTargets.join(', ')})`);
+    }
+    throw err;
   }
 
   return { results, hookPlan };
+}
+
+function requireFlagValue(argv, nextIndex, flagName) {
+  const val = argv[nextIndex];
+  if (!val || val.startsWith('-')) {
+    throw new Error(`${flagName} requires a value (prefix paths starting with '-' using './')`);
+  }
+  return val;
 }
 
 export function parseArgs(argv) {
@@ -679,17 +1080,16 @@ export function parseArgs(argv) {
     } else if (arg === '--help' || arg === '-h') {
       opts.help = true;
     } else if (arg === '--only') {
-      const next = argv[++i];
-      if (!next) throw new Error('--only requires a comma-separated list');
-      opts.targets = next.split(',').map((s) => s.trim()).filter(Boolean);
+      const raw = requireFlagValue(argv, ++i, '--only');
+      const parsed = [...new Set(raw.split(',').map((s) => s.trim()).filter(Boolean))];
+      if (parsed.length === 0) {
+        throw new Error('--only requires at least one target');
+      }
+      opts.targets = parsed;
     } else if (arg === '--local') {
-      const next = argv[++i];
-      if (!next) throw new Error('--local requires a file path');
-      opts.localPath = path.resolve(next);
+      opts.localPath = path.resolve(requireFlagValue(argv, ++i, '--local'));
     } else if (arg === '--home') {
-      const next = argv[++i];
-      if (!next) throw new Error('--home requires a directory path');
-      opts.home = path.resolve(next);
+      opts.home = path.resolve(requireFlagValue(argv, ++i, '--home'));
     } else {
       throw new Error(`Unknown option: ${arg}`);
     }
@@ -707,7 +1107,7 @@ Options:
   --local <path>        Optional private JSON overlay (not tracked in git)
   --sync-hooks          Also sync herdr integrations & OpenViking plugin updates
   --backup              Create timestamped .bak copies before modifying files
-  --home <dir>          Override target $HOME directory
+  --home <dir>          Override target $HOME directory (cannot combine with --apply --sync-hooks)
   -h, --help            Show this help message`);
 }
 

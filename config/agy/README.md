@@ -6,7 +6,7 @@
 
 | 仓库基线 | 目标路径 | 同步内容 |
 | :--- | :--- | :--- |
-| [settings.base.json](settings.base.json) | `~/.gemini/antigravity-cli/settings.json` | 主题、状态栏、`toolPermission`、`usageIndicators`、通用 `permissions.allow`（OpenViking MCP 工具、`cp`、`gh`） |
+| [settings.base.json](settings.base.json) | `~/.gemini/antigravity-cli/settings.json` | 主题、状态栏、`toolPermission`（设为 `always-proceed`，自动放行工具调用）、`usageIndicators`、通用 `permissions.allow`（OpenViking MCP 工具、`cp`、`gh`），权限收紧为 `0600` |
 | [config.base.json](config.base.json) | `~/.gemini/config/config.json` | `plugins.swarm.enabled` |
 
 ## 保留在目标机本地（不入库）
