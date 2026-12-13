@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import {
   HARDCODED_HOME_PATH_RE,
   advanceTomlMultilineState,
+  assertValidJsonUnicode,
   containsSensitiveArgPair,
   containsSensitiveValue,
   inspectTomlComplexValue,
@@ -20,7 +21,9 @@ import {
   parseSimpleTomlValue,
   parseTomlAssignmentLine,
   parseTomlHeaderLine,
+  readUtf8FileStrict,
   safeJsonErrorSummary,
+  validateJsonIntegrity,
 } from './privacy.mjs';
 import { parseBaseTomlStrict } from './toml.mjs';
 
@@ -148,6 +151,12 @@ export function lintConfigBaseFile(content, relPath) {
       parsed = JSON.parse(content);
     } catch (err) {
       return [`${relPath}: ${safeJsonErrorSummary(err)}`];
+    }
+    try {
+      validateJsonIntegrity(content, relPath, { rejectDuplicateKeys: true, rejectUnsafeNumbers: true });
+      assertValidJsonUnicode(parsed, relPath);
+    } catch (err) {
+      errors.push(`${relPath}: ${err.message}`);
     }
     const walk = (node, keyPath) => {
       if (Array.isArray(node)) {
@@ -329,7 +338,14 @@ export function lintRepo(repoRoot) {
   for (const rel of files) {
     const abs = path.join(repoRoot, rel);
     if (!fs.existsSync(abs) || fs.statSync(abs).isDirectory()) continue;
-    const content = fs.readFileSync(abs, 'utf8');
+    const isConfigBase = /^config\/.+\.(?:json|toml)$/.test(rel);
+    let content;
+    try {
+      content = isConfigBase ? readUtf8FileStrict(abs) : fs.readFileSync(abs, 'utf8');
+    } catch (err) {
+      errors.push(`${rel}: ${err.message}`);
+      continue;
+    }
 
     if (/^skills\/[^/]+\/SKILL\.md$/.test(rel)) {
       errors.push(...lintSkillFrontmatter(content, rel));
@@ -344,7 +360,7 @@ export function lintRepo(repoRoot) {
       errors.push(...lintReadmePresentState(content, rel));
     }
 
-    if (/^config\/.+\.(?:json|toml)$/.test(rel)) {
+    if (isConfigBase) {
       errors.push(...lintConfigBaseFile(content, rel));
     }
   }

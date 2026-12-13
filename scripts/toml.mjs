@@ -475,15 +475,16 @@ export function parseTomlDocument(input) {
     while (true) {
       skipWs();
       if (peek() === '\n') fail('newlines are not allowed inside inline table');
+      const keyLine = line;
       const keySegs = parseKeyPath();
       skipWs();
-      if (peek() !== '=') fail('expected "=" in inline table');
+      if (peek() !== '=') fail('expected "=" in inline table', keyLine);
       advance();
       skipWs();
       if (peek() === '\n') fail('newlines are not allowed inside inline table');
       const val = parseValue();
       const valNode = val && typeof val === 'object' && val.kind === 'table' ? val : makeValueNode(val);
-      assignInTable(tbl, keySegs, valNode);
+      assignInTable(tbl, keySegs, valNode, keyLine);
       skipWs();
       if (peek() === ',') {
         advance();

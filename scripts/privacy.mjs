@@ -7,6 +7,170 @@ import fs from 'node:fs';
 const UTF8_STRICT_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 /**
+ * Verify a JS string contains only valid Unicode scalar values (no lone UTF-16 surrogates).
+ */
+export function assertValidUnicodeScalars(str, label = 'string') {
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        i++;
+        continue;
+      }
+      throw new Error(`Invalid Unicode: unpaired high surrogate in ${label}`);
+    }
+    if (code >= 0xDC00 && code <= 0xDFFF) {
+      throw new Error(`Invalid Unicode: unpaired low surrogate in ${label}`);
+    }
+  }
+}
+
+/**
+ * Recursively verify all keys and string values in a parsed JSON object have
+ * valid Unicode scalar values (no unpaired UTF-16 surrogates).
+ */
+export function assertValidJsonUnicode(node, label = 'JSON') {
+  if (typeof node === 'string') {
+    assertValidUnicodeScalars(node, label);
+    return;
+  }
+  if (Array.isArray(node)) {
+    for (const item of node) assertValidJsonUnicode(item, label);
+    return;
+  }
+  if (node && typeof node === 'object') {
+    for (const [k, v] of Object.entries(node)) {
+      assertValidUnicodeScalars(k, label);
+      assertValidJsonUnicode(v, label);
+    }
+  }
+}
+
+/**
+ * Linearly scan syntactically valid JSON text to detect:
+ *  - duplicate keys within the same object (after JSON string decoding)
+ *  - numbers that cannot be losslessly represented in IEEE-754 JS numbers
+ *    (non-finite floats like `1e400`, unsafe integers outside ±(2^53-1), or
+ *    numbers whose numeric value loses precision on round-trip).
+ */
+export function validateJsonIntegrity(rawText, filePath, { rejectDuplicateKeys = true, rejectUnsafeNumbers = false } = {}) {
+  const src = String(rawText || '');
+  const len = src.length;
+  let i = 0;
+
+  const skipWs = () => {
+    while (i < len && (src[i] === ' ' || src[i] === '\t' || src[i] === '\n' || src[i] === '\r')) i++;
+  };
+
+  const readJsonString = () => {
+    const start = i;
+    i++; // opening "
+    while (i < len) {
+      const ch = src[i];
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        i++;
+        return JSON.parse(src.slice(start, i));
+      }
+      i++;
+    }
+    throw new Error(`Failed to parse JSON at ${filePath}: invalid JSON syntax`);
+  };
+
+  const readJsonValue = () => {
+    skipWs();
+    if (i >= len) return;
+    const ch = src[i];
+    if (ch === '"') {
+      readJsonString();
+      return;
+    }
+    if (ch === '{') {
+      i++;
+      const seenKeys = new Set();
+      skipWs();
+      if (src[i] === '}') {
+        i++;
+        return;
+      }
+      while (i < len) {
+        skipWs();
+        const key = readJsonString();
+        if (rejectDuplicateKeys) {
+          if (seenKeys.has(key)) {
+            throw new Error(`Duplicate JSON key '${key}' in ${filePath}`);
+          }
+          seenKeys.add(key);
+        }
+        skipWs();
+        if (src[i] === ':') i++;
+        readJsonValue();
+        skipWs();
+        if (src[i] === ',') {
+          i++;
+          continue;
+        }
+        if (src[i] === '}') {
+          i++;
+          return;
+        }
+        return;
+      }
+      return;
+    }
+    if (ch === '[') {
+      i++;
+      skipWs();
+      if (src[i] === ']') {
+        i++;
+        return;
+      }
+      while (i < len) {
+        readJsonValue();
+        skipWs();
+        if (src[i] === ',') {
+          i++;
+          continue;
+        }
+        if (src[i] === ']') {
+          i++;
+          return;
+        }
+        return;
+      }
+      return;
+    }
+    // Literal or number
+    const start = i;
+    while (i < len && !/[\s,\]}:]/.test(src[i])) i++;
+    const tok = src.slice(start, i);
+    if (rejectUnsafeNumbers && /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(tok)) {
+      const num = Number(tok);
+      if (!Number.isFinite(num)) {
+        throw new Error(`Unsupported non-finite JSON number in ${filePath} cannot be losslessly round-tripped`);
+      }
+      if (!tok.includes('.') && !tok.includes('e') && !tok.includes('E')) {
+        if (!Number.isSafeInteger(num)) {
+          throw new Error(`Unsafe 64-bit integer in ${filePath} cannot be losslessly preserved by JSON.parse`);
+        }
+      } else {
+        const mantissa = tok.split(/[eE]/)[0].replace(/^-/, '').replace('.', '');
+        const sigDigits = mantissa.replace(/^0+/, '').replace(/0+$/, '');
+        if ((num === 0 && sigDigits.length > 0) || sigDigits.length > 15) {
+          throw new Error(`Precision-losing JSON number in ${filePath} cannot be losslessly preserved by JSON.parse`);
+        }
+      }
+    }
+  };
+
+  readJsonValue();
+}
+
+/**
  * Read a file as strict UTF-8, rejecting invalid byte sequences (e.g. 0xFF)
  * instead of silently replacing them with U+FFFD.
  */
@@ -143,6 +307,7 @@ const INLINE_SECRET_VALUE_RE =
   /(?:\bsk-(?:ant-)?[A-Za-z0-9_-]{10,}\b|\bghp_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bAKIA[0-9A-Z]{16}\b|\bBearer\s+(?!<)[A-Za-z0-9._-]{12,}\b)/i;
 
 const HEADER_KV_IN_STR_RE = /(?:^|[\s"';])([A-Za-z][A-Za-z0-9_-]*)\s*:\s*([^\s"';]+)/g;
+const HTTP_HEADER_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
 
 function isPlaceholderVal(raw) {
   const unquoted = String(raw || '').replace(/^["']|["']$/g, '').trim();
@@ -207,7 +372,7 @@ export function tokenizeShellLike(str) {
 
 /**
  * Return true if a CLI flag token (e.g. `--token`, `--private-key`, `--cookie`,
- * `--header`, `-H`) is used to pass credentials or auth headers.
+ * `--registry-auth`, `--header`, `-H`) is used to pass credentials or auth headers.
  */
 export function isSensitiveCliFlag(flag) {
   if (typeof flag !== 'string') return false;
@@ -217,7 +382,11 @@ export function isSensitiveCliFlag(flag) {
   const name = trimmed.slice(2);
   if (!name || name.includes('=')) return false;
   if (name.toLowerCase() === 'header') return true;
-  return isSensitiveKeyName(name);
+  if (isSensitiveKeyName(name)) return true;
+  // Cover CLI flags carrying `auth` (e.g. `--registry-auth`, `--custom-auth`, `--server-auth`)
+  // without broadening JSON object key matching for containers like `customAuth`.
+  const words = splitKeyWords(name);
+  return words.includes('auth');
 }
 
 function isSensitiveHeaderSpec(headerText) {
@@ -225,8 +394,10 @@ function isSensitiveHeaderSpec(headerText) {
   const idx = headerText.indexOf(':');
   if (idx <= 0) return false;
   const hName = headerText.slice(0, idx).trim();
+  // HTTP header names must be RFC 7230 tokens (no spaces/parens like `Bash(gh secret:*)`).
+  if (!HTTP_HEADER_NAME_RE.test(hName)) return false;
   const hVal = headerText.slice(idx + 1).trim();
-  if (hVal.startsWith('//')) return false;
+  if (!hVal || hVal.startsWith('*') || hVal.startsWith('//')) return false;
   return !isPlaceholderVal(hVal) && isSensitiveKeyName(hName);
 }
 
@@ -239,7 +410,7 @@ function isSensitiveEnvAssignment(tokenText) {
 
 /**
  * Return true if a single CLI argument token carries credentials on its own
- * (e.g. `AUTH_TOKEN=SYNTH`, `--token=SYNTH`, `--private-key=SYNTH`, `--header=X-Auth: SYNTH`).
+ * (e.g. `AUTH_TOKEN=SYNTH`, `--token=SYNTH`, `--registry-auth=SYNTH`, `--header=X-Auth: SYNTH`).
  */
 export function isSensitiveSingleArg(arg) {
   if (typeof arg !== 'string' || !arg) return false;
@@ -252,7 +423,7 @@ export function isSensitiveSingleArg(arg) {
     if (flagName.toLowerCase() === 'header') {
       return isSensitiveHeaderSpec(flagVal);
     }
-    return isSensitiveKeyName(flagName);
+    return isSensitiveCliFlag(`--${flagName}`);
   }
 
   if (arg.startsWith('-H') && arg.length > 2) {
@@ -267,12 +438,12 @@ function isHeaderFlag(flag) {
   return typeof flag === 'string' && (flag === '-H' || flag.toLowerCase() === '--header');
 }
 
-function hasDynamicSensitivePattern(value) {
-  // 1. Check inline Header: Value pairs directly in text (covers embedded headers inside prose/commands)
+function hasDynamicSensitivePattern(value, depth = 0) {
+  // 1. Check inline Header: Value pairs directly in text (covers embedded headers inside commands)
   HEADER_KV_IN_STR_RE.lastIndex = 0;
   let m;
   while ((m = HEADER_KV_IN_STR_RE.exec(value)) !== null) {
-    if (m[2].startsWith('//')) continue;
+    if (m[2].startsWith('//') || m[2].startsWith('*')) continue;
     if (!isPlaceholderVal(m[2]) && isSensitiveKeyName(m[1])) return true;
   }
 
@@ -281,12 +452,19 @@ function hasDynamicSensitivePattern(value) {
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     if (isSensitiveSingleArg(tok)) return true;
+
+    // Recursively inspect nested shell command strings (e.g. `sh -c 'helper --token SYNTH'`, `bash -lc "env AUTH_TOKEN=SYNTH helper"`)
+    if (depth < 3 && tok !== value && /[\s=:]/.test(tok)) {
+      if (containsSensitiveValueAtDepth(tok, depth + 1)) return true;
+    }
+
     if (i + 1 < tokens.length && isSensitiveCliFlag(tok)) {
       const next = tokens[i + 1];
       if (isPlaceholderVal(next)) continue;
       if (isHeaderFlag(tok)) {
         if (isSensitiveHeaderSpec(next)) return true;
-      } else if (!next.startsWith('-')) {
+      } else {
+        // Value-taking sensitive flags (e.g. `--token '-SYNTH'`) take the next arg even if it starts with `-`.
         return true;
       }
     }
@@ -295,11 +473,7 @@ function hasDynamicSensitivePattern(value) {
   return false;
 }
 
-/**
- * Return true if a string value embeds URL credentials, sensitive query params,
- * secret tokens, inline env secret assignments, sensitive headers, or secret CLI flags.
- */
-export function containsSensitiveValue(value) {
+function containsSensitiveValueAtDepth(value, depth) {
   if (typeof value !== 'string' || !value) return false;
   if (URL_USERINFO_RE.test(value)) {
     URL_USERINFO_RE.lastIndex = 0;
@@ -312,7 +486,16 @@ export function containsSensitiveValue(value) {
   }
   URL_SENSITIVE_QUERY_RE.lastIndex = 0;
   if (INLINE_SECRET_VALUE_RE.test(value)) return true;
-  return hasDynamicSensitivePattern(value);
+  return hasDynamicSensitivePattern(value, depth);
+}
+
+/**
+ * Return true if a string value embeds URL credentials, sensitive query params,
+ * secret tokens, inline env secret assignments, sensitive headers, nested shell
+ * commands carrying secrets, or secret CLI flags.
+ */
+export function containsSensitiveValue(value) {
+  return containsSensitiveValueAtDepth(value, 0);
 }
 
 /**
@@ -551,27 +734,56 @@ export function parseTomlAssignmentLine(line) {
  * preserved trailing comment (including leading whitespace before `#`).
  */
 export function splitTomlValueAndComment(raw) {
-  let inSingle = false;
-  let inDouble = false;
+  let quote = null; // '"', "'", '"""', "'''"
   let escaped = false;
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
-    if (inDouble) {
+    if (quote === '"""') {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (raw.slice(i, i + 3) === '"""') {
+        let qCount = 0;
+        while (raw[i + qCount] === '"') qCount++;
+        quote = null;
+        i += Math.min(qCount, 5) - 1;
+      }
+      continue;
+    }
+    if (quote === "'''") {
+      if (raw.slice(i, i + 3) === "'''") {
+        let qCount = 0;
+        while (raw[i + qCount] === "'") qCount++;
+        quote = null;
+        i += Math.min(qCount, 5) - 1;
+      }
+      continue;
+    }
+    if (quote === '"') {
       if (escaped) escaped = false;
       else if (ch === '\\') escaped = true;
-      else if (ch === '"') inDouble = false;
+      else if (ch === '"') quote = null;
       continue;
     }
-    if (inSingle) {
-      if (ch === "'") inSingle = false;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
       continue;
     }
-    if (ch === '"') {
-      if (raw.slice(i, i + 3) === '"""') return { value: raw.trim(), trailing: '' };
-      inDouble = true;
+    if (raw.slice(i, i + 3) === '"""') {
+      quote = '"""';
+      i += 2;
+    } else if (raw.slice(i, i + 3) === "'''") {
+      quote = "'''";
+      i += 2;
+    } else if (ch === '"') {
+      quote = '"';
     } else if (ch === "'") {
-      if (raw.slice(i, i + 3) === "'''") return { value: raw.trim(), trailing: '' };
-      inSingle = true;
+      quote = "'";
     } else if (ch === '#') {
       const before = raw.slice(0, i);
       const value = before.trim();

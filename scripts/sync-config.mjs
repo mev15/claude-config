@@ -21,6 +21,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   advanceTomlMultilineState,
+  assertValidJsonUnicode,
   containsSensitiveArgPair,
   containsSensitiveValue,
   isSensitiveKeyName,
@@ -31,9 +32,9 @@ import {
   redactDisplayArray,
   safeJsonErrorSummary,
   sanitizeDisplayString,
+  validateJsonIntegrity,
 } from './privacy.mjs';
 import {
-  assertValidUnicodeScalars,
   formatTomlValue,
   lookupTomlNode,
   parseBaseTomlStrict,
@@ -49,6 +50,17 @@ const SAFE_TOML_SECTION_RE = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
 const ALLOWED_LOCAL_TOP_KEYS = new Set(['claude', 'codex', 'agy', 'openviking']);
 const ALLOWED_LOCAL_AGY_KEYS = new Set(['settings', 'config']);
 const POSITIONAL_ARRAY_KEYS = new Set(['args', 'argv', 'commandargs']);
+const SET_ARRAY_KEYS = new Set([
+  'allow',
+  'deny',
+  'ask',
+  'trustedworkspaces',
+  'usageindicators',
+  'recallqueryfilters',
+  'capturefilters',
+  'recallexcludeuris',
+  'nativeagents',
+]);
 
 function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
@@ -58,8 +70,13 @@ function isStringArray(v) {
   return Array.isArray(v) && v.every((item) => typeof item === 'string');
 }
 
+function isSetArrayKey(key) {
+  return Boolean(key) && SET_ARRAY_KEYS.has(String(key).toLowerCase());
+}
+
 function isPositionalArgArray(key, arr) {
   if (!Array.isArray(arr)) return false;
+  if (isSetArrayKey(key)) return false;
   if (key && POSITIONAL_ARRAY_KEYS.has(String(key).toLowerCase())) return true;
   if (containsSensitiveArgPair(arr)) return true;
   // Arrays carrying repeated CLI flags (e.g. `["--header", "A", "--header", "B"]`) are positional.
@@ -102,7 +119,18 @@ export function mergeJson(target, patch) {
     const out = isPlainObject(target) ? structuredClone(target) : {};
     for (const [key, value] of Object.entries(patch)) {
       if (value === undefined) continue;
-      if (Array.isArray(value) && (isPositionalArgArray(key, value) || isPositionalArgArray(key, out[key]))) {
+      if (Array.isArray(value) && isSetArrayKey(key)) {
+        const base = Array.isArray(out[key]) ? out[key].map((item) => structuredClone(item)) : [];
+        const seen = new Set(base.map((item) => JSON.stringify(item)));
+        for (const item of value) {
+          const sig = JSON.stringify(item);
+          if (!seen.has(sig)) {
+            seen.add(sig);
+            base.push(structuredClone(item));
+          }
+        }
+        out[key] = base;
+      } else if (Array.isArray(value) && (isPositionalArgArray(key, value) || isPositionalArgArray(key, out[key]))) {
         out[key] = structuredClone(value);
       } else if (Object.prototype.hasOwnProperty.call(out, key)) {
         out[key] = mergeJson(out[key], value);
@@ -571,23 +599,6 @@ function assertNotSymlink(filePath) {
   return lstat;
 }
 
-function assertValidJsonUnicode(node, filePath) {
-  if (typeof node === 'string') {
-    assertValidUnicodeScalars(node, filePath);
-    return;
-  }
-  if (Array.isArray(node)) {
-    for (const item of node) assertValidJsonUnicode(item, filePath);
-    return;
-  }
-  if (isPlainObject(node)) {
-    for (const [k, v] of Object.entries(node)) {
-      assertValidUnicodeScalars(k, filePath);
-      assertValidJsonUnicode(v, filePath);
-    }
-  }
-}
-
 function readJsonFileStrict(filePath, { allowEmpty = true } = {}) {
   const lstat = assertNotSymlink(filePath);
   if (!lstat) return { exists: false, data: {}, raw: '', mode: null };
@@ -603,13 +614,19 @@ function readJsonFileStrict(filePath, { allowEmpty = true } = {}) {
     if (!isPlainObject(parsed)) {
       throw new Error('root value must be a JSON object');
     }
+    validateJsonIntegrity(raw, filePath, { rejectDuplicateKeys: true, rejectUnsafeNumbers: true });
     assertValidJsonUnicode(parsed, filePath);
     return { exists: true, data: parsed, raw, mode: lstat.mode & 0o777 };
   } catch (err) {
     if (err.message === 'root value must be a JSON object') {
       throw new Error(`Failed to parse JSON at ${filePath}: root value must be a JSON object`);
     }
-    if (err.message.startsWith('Invalid Unicode:')) {
+    if (
+      err.message.startsWith('Invalid Unicode:')
+      || err.message.startsWith('Duplicate JSON key')
+      || err.message.startsWith('Unsupported non-finite JSON number')
+      || err.message.startsWith('Unsafe 64-bit integer')
+    ) {
       throw err;
     }
     throw new Error(`Failed to parse JSON at ${filePath}: ${safeJsonErrorSummary(err)}`);
@@ -846,8 +863,7 @@ function planJsonTarget({
   const modeNeedsTightening =
     existing.exists
     && existing.mode !== null
-    && (existing.mode & 0o077) !== 0
-    && effectiveMode === 0o600;
+    && existing.mode !== effectiveMode;
 
   if (modeNeedsTightening) {
     changes.push(`~ mode: ${formatOctalMode(existing.mode)} -> ${formatOctalMode(effectiveMode)}`);
@@ -882,7 +898,7 @@ function planCodexTarget({ targetPath, baseTomlPath, localOverlay, backup }) {
   const { content, changed: contentChanged, changes } = mergeCodexToml(existingText, baseText, overlaySections);
 
   const requiredMode = 0o600;
-  const modeNeedsTightening = exists && existingMode !== null && (existingMode & 0o077) !== 0;
+  const modeNeedsTightening = exists && existingMode !== null && existingMode !== requiredMode;
   if (modeNeedsTightening) {
     changes.push(`~ mode: ${formatOctalMode(existingMode)} -> ${formatOctalMode(requiredMode)}`);
   }
