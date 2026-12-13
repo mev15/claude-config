@@ -1,0 +1,13 @@
+model_reasoning_effort = "xhigh"
+approval_policy = "on-request"
+approvals_reviewer = "auto_review"
+sandbox_mode = "workspace-write"
+service_tier = "fast"
+
+[features]
+hooks = true
+plugin_hooks = true
+memories = false
+
+[sandbox_workspace_write]
+network_access = true

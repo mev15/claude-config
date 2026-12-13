@@ -6,7 +6,7 @@ Codex 的授权由两个正交维度决定：**谁来批**（`approvals_reviewer
 
 ## 可直接合并的配置片段（权威内容）
 
-合并进 `~/.codex/config.toml`。注意 TOML 语法：三个顶层键必须放在**第一个 `[table]` 之前**，两个表追加到文件末尾。
+合并进 `~/.codex/config.toml`。注意 TOML 语法：顶层键必须放在**第一个 `[table]` 之前**，`[sandbox_workspace_write]` 表追加到文件末尾。
 
 ```toml
 approval_policy    = "on-request"
@@ -15,9 +15,6 @@ sandbox_mode       = "workspace-write"
 
 [sandbox_workspace_write]
 network_access = true
-
-[auto_review]
-policy = "允许工作区内读写、构建、测试与 git 只读操作；拒绝 git push/force、rm -rf、写 ~/.ssh 或凭证文件、向外部服务发送数据。"
 ```
 
 ## 逐项说明
@@ -28,7 +25,7 @@ policy = "允许工作区内读写、构建、测试与 git 只读操作；拒�
 | 2 | `approval_policy` | `"on-request"` | `"on-request"` | 模型自行决定何时发起审批；其余可选 `untrusted` / `on-failure` / `granular` / `never` |
 | 3 | `sandbox_mode` | `"workspace-write"` | `"workspace-write"` | 工作区内可读写、可执行命令；越界写与联网触发审批升级。其余可选 `read-only` / `danger-full-access` |
 | 4 | `sandbox_workspace_write.network_access` | `true` | `false` | 默认关闭时沙箱内注入 `CODEX_SANDBOX_NETWORK_DISABLED=1`，切断全部出站连接——`npm install`、拉 crate、**以及本地 RPC 节点**一并不可达 |
-| 5 | `auto_review.policy` | 见上 | 内置通用策略 | 给审批模型的自然语言准则，只接受字符串。属软约束由模型执行，硬边界仍是沙箱 |
+| 5 | `auto_review.policy` | 不配置（使用内置策略） | 内置 Guardian 策略 | 留空以使用官方内置完整策略（覆盖数据外泄、凭证探测、持久化降权、破坏性 `rm -rf` 与受保护分支推送），并保留 `Post-denial user approval`（拦截高风险后可经用户明确授权放行）。注意：手动设置 `auto_review.policy` 会整体替换内置策略而非追加；若自定义，应区分「未授权拒绝、用户明确授权后放行」与「绝对拒绝」，避免无条件拒绝阻断用户事后授权 |
 
 等价的一次性 CLI 开关是 `codex --approve-for-me`（同时强制 workspace-write 沙箱）；交互式会话中 `/approvals` 可随时切换 Read Only / Default / Approve for me / Full Access。
 

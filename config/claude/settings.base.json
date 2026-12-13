@@ -1,0 +1,25 @@
+{
+  "env": {
+    "ARCHIFY_UPDATE_CHECK_DISABLED": "1",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+  },
+  "permissions": {
+    "defaultMode": "auto"
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "ccstatusline",
+    "padding": 0,
+    "refreshInterval": 10
+  },
+  "enabledPlugins": {
+    "typescript-lsp@claude-plugins-official": true,
+    "rust-analyzer-lsp@claude-plugins-official": true,
+    "openviking-memory@openviking": true
+  },
+  "outputStyle": "Concise",
+  "language": "Chinese",
+  "autoMemoryEnabled": false,
+  "effortLevel": "xhigh",
+  "theme": "dark"
+}

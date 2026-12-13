@@ -2,6 +2,71 @@
 
 > 主动配置项与系统默认值的对照，便于按需合并采用。默认值以官方 settings JSON Schema（`json.schemastore.org/claude-code-settings.json`）为准，核对日期 2026-07-23。
 
+## 一键多机同步（Claude / Codex / AGY / OpenViking）
+
+仓库内置零依赖同步脚本 [scripts/sync-config.mjs](../scripts/sync-config.mjs)，将以下去密钥基线配置以**两阶段预检 + 无损深合并**方式同步到目标机器（保留各机已有的凭据、OAuth、MCP key、`trustedWorkspaces`、`[projects.*]`、`[hooks.state.*]` 与各宿主 `model` 配置；三端基线均不写入 `model`）：
+
+- Claude Code：[claude/settings.base.json](claude/settings.base.json) → `~/.claude/settings.json`（含基础偏好与插件开关，权限统一收紧为 `0600`；状态栏调用全局 `ccstatusline` 二进制，需先安装并在 `PATH` 可见；下方「按需合并的配置片段」中的 `permissions.deny` 递归删除保护、`preferredNotifChannel` 及 `npx -y ccstatusline@latest` 形式保留为按需手动叠加）
+- Codex：[codex/base.toml](codex/base.toml) → `~/.codex/config.toml`（注意：包含 `approvals_reviewer = "auto_review"` 与 `sandbox_workspace_write.network_access = true`，并强制收紧为 `0600`；若目标配置已使用 `[approval_policy.granular]` 等冲突表，同步器会拒绝写入并提示）
+- Antigravity (`agy`)：[agy/settings.base.json](agy/settings.base.json) & [agy/config.base.json](agy/config.base.json)（注意：包含 `toolPermission = "always-proceed"`，状态栏依赖全局 `jq` 与 `ccstatusline`，权限强制 `0600`，详见 [agy/](agy/)）
+- OpenViking：[openviking/plugin.base.json](openviking/plugin.base.json) → `~/.openviking/ovcli.conf` 的 `plugin` 段（仅在文件已存在且非空时合并，并始终收紧权限为 `0600`）
+
+```bash
+# 默认 dry-run，预览差异（不修改任何文件，敏感字段与凭据自动脱敏）
+node scripts/sync-config.mjs
+
+# 实际合并写入（可选 --backup 生成安全权限 .bak，--only 过滤宿主）
+node scripts/sync-config.mjs --apply
+
+# 可选：叠加不入库的本机私有配置（建议权限 chmod 600）
+node scripts/sync-config.mjs --apply --local ~/.config/agent-sync/local.json
+
+# 可选：按已安装宿主同步 herdr integration 与 OpenViking 插件更新（不可与非默认 --home 组合）
+node scripts/sync-config.mjs --apply --sync-hooks
+```
+
+### `--local` 私有叠加文件结构（不入 Git）
+
+`--local` 优先级高于仓库基线（同键以 `--local` 为准）。数组合并区分两类语义：
+- **集合型数组**（如 `permissions.allow`、`permissions.deny`、`trustedWorkspaces`、`usageIndicators`）：保留本机已有项，按值去重追加新增项；
+- **位置参数数组**（如 `args`、`argv`、`commandArgs`，或包含重复 CLI flag / `--token <val>` 配对的参数数组）：整体替换以保留标志与参数的位置对应关系，在 `--local` 中需提供完整参数列表。
+
+各宿主节点均为普通 JSON 对象，其中 `openviking` 直接对应 `ovcli.conf` 的 `plugin` 段（不要额外再包一层 `plugin`）：
+
+```json
+{
+  "claude": {
+    "model": "<YOUR_CLAUDE_MODEL>",
+    "permissions": {
+      "deny": ["Bash(rm -rf *)"]
+    }
+  },
+  "codex": {
+    "root": {
+      "model": "<YOUR_CODEX_MODEL>"
+    },
+    "features": {
+      "memories": false
+    }
+  },
+  "agy": {
+    "settings": {
+      "model": "<YOUR_AGY_MODEL>",
+      "trustedWorkspaces": ["<YOUR_WORKSPACE_DIR>"],
+      "permissions": {
+        "allow": ["command(git status)"]
+      }
+    },
+    "config": {}
+  },
+  "openviking": {
+    "claude_code": {
+      "autoCapture": false
+    }
+  }
+}
+```
+
 ## 可直接合并的配置片段（权威内容）
 
 将以下键**合并**进 `~/.claude/settings.json`（注意是合并不是覆盖——`permissions` 下已有的 `allow` 等键保持不动）：
@@ -62,6 +127,10 @@
 ## Codex
 
 同机另一 harness（OpenAI Codex CLI）的审批与沙箱配置见 [codex/](codex/)——`approvals_reviewer` 把审批人交给模型，对应 Claude Code 的 `permissions.defaultMode: "auto"`。
+
+## Antigravity CLI (`agy`)
+
+同机 Antigravity CLI 的主题、状态栏、工具权限与插件开关见 [agy/](agy/)。
 
 ## OpenViking
 

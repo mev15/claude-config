@@ -10,6 +10,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import {
+  HARDCODED_HOME_PATH_RE,
+  advanceTomlMultilineState,
+  assertValidJsonUnicode,
+  containsSensitiveArgPair,
+  containsSensitiveValue,
+  inspectTomlComplexValue,
+  isSensitiveKeyName,
+  parseSimpleTomlValue,
+  parseTomlAssignmentLine,
+  parseTomlHeaderLine,
+  readUtf8FileStrict,
+  safeJsonErrorSummary,
+  sanitizeKeyForDisplay,
+  validateJsonIntegrity,
+} from './privacy.mjs';
+import { parseBaseTomlStrict } from './toml.mjs';
 
 const PRIVACY_RULES = [
   { label: 'Tailscale host IP (100.64.0.0/10)', re: /\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b(?!\/10\b)/ },
@@ -17,9 +34,40 @@ const PRIVACY_RULES = [
   { label: 'GitHub classic PAT (ghp_)', re: /\bghp_[A-Za-z0-9]{20,}\b/ },
   { label: 'GitHub fine-grained PAT (github_pat_)', re: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/ },
   { label: 'Anthropic API key (sk-ant-)', re: /\bsk-ant-[A-Za-z0-9_-]{10,}\b/ },
+  { label: 'Secret API key (sk-...)', re: /\bsk-(?!ant-)[A-Za-z0-9_-]{20,}\b/ },
+  { label: 'Bearer token literal', re: /\bBearer\s+(?!<)[A-Za-z0-9._-]{20,}\b/ },
+  { label: 'Three-segment API key / JWT literal', re: /\b(?:api_key|apiKey|token)["']?\s*[:=]\s*["'][A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{16,}["']/ },
   { label: 'AWS Access Key (AKIA)', re: /\bAKIA[0-9A-Z]{16}\b/ },
   { label: 'Hardcoded private workspace path', re: new RegExp('/root/' + 'project/') },
 ];
+
+const FORBIDDEN_MACHINE_JSON_KEYS = new Set([
+  'trustedworkspaces',
+  'hooks',
+  'modelsettings',
+  'model',
+  'url',
+]);
+
+const FORBIDDEN_TOML_ROOT_SECTIONS = new Set([
+  'projects',
+  'mcp_servers',
+  'tui',
+  'marketplaces',
+  'plugins',
+]);
+
+const SAFE_BASE_TOML_SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
+
+function isForbiddenTomlSection(segments) {
+  if (!segments || segments.length === 0) return false;
+  const first = segments[0].toLowerCase();
+  if (FORBIDDEN_TOML_ROOT_SECTIONS.has(first)) return true;
+  if (first === 'hooks' && segments.length >= 2 && segments[1].toLowerCase() === 'state') {
+    return true;
+  }
+  return false;
+}
 
 const STALE_README_PATTERNS = [
   /已退役/,
@@ -96,6 +144,165 @@ export function lintPrivacyContent(content, relPath) {
   return errors;
 }
 
+export function lintConfigBaseFile(content, relPath) {
+  const errors = [];
+  if (relPath.endsWith('.json')) {
+    let parsed;
+    try {
+      parsed = JSON.parse(content);
+    } catch (err) {
+      return [`${relPath}: ${safeJsonErrorSummary(err)}`];
+    }
+    try {
+      validateJsonIntegrity(content, relPath, { rejectDuplicateKeys: true, rejectUnsafeNumbers: true });
+      assertValidJsonUnicode(parsed, relPath);
+    } catch (err) {
+      errors.push(`${relPath}: ${err.message}`);
+    }
+    const walk = (node, keyPath) => {
+      if (Array.isArray(node)) {
+        if (containsSensitiveArgPair(node)) {
+          errors.push(`${relPath}: potential secret CLI argument in '${keyPath}'`);
+        }
+        node.forEach((item, idx) => walk(item, `${keyPath}[${idx}]`));
+        return;
+      }
+      if (node && typeof node === 'object') {
+        for (const [k, v] of Object.entries(node)) {
+          const safeKeyLabel = sanitizeKeyForDisplay(k);
+          const nextPath = keyPath ? `${keyPath}.${safeKeyLabel}` : safeKeyLabel;
+          if (FORBIDDEN_MACHINE_JSON_KEYS.has(k.toLowerCase()) || isSensitiveKeyName(k)) {
+            errors.push(`${relPath}: forbidden secret/machine-specific key '${nextPath}' in public base config`);
+          }
+          if (containsSensitiveValue(k)) {
+            errors.push(`${relPath}: potential secret/credential embedded in key '${nextPath}'`);
+          }
+          if (HARDCODED_HOME_PATH_RE.test(k)) {
+            errors.push(`${relPath}: hardcoded home path in key '${nextPath}'`);
+          }
+          walk(v, nextPath);
+        }
+        return;
+      }
+      if (typeof node === 'string') {
+        if (HARDCODED_HOME_PATH_RE.test(node)) {
+          errors.push(`${relPath}: hardcoded home path in '${keyPath}'`);
+        }
+        if (containsSensitiveValue(node)) {
+          errors.push(`${relPath}: potential secret/credential value in '${keyPath}'`);
+        }
+      }
+    };
+    walk(parsed, '');
+    return errors;
+  }
+
+  if (relPath.endsWith('.toml')) {
+    const lines = content.split(/\r?\n/);
+    let ml = { quote: null, bracketDepth: 0, braceDepth: 0 };
+    let currentSection = [];
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const inMultiline = ml.quote !== null || ml.bracketDepth > 0 || ml.braceDepth > 0;
+      if (inMultiline) {
+        if (HARDCODED_HOME_PATH_RE.test(line)) {
+          errors.push(`${relPath}:${i + 1}: hardcoded home path in public base config`);
+        }
+        if (containsSensitiveValue(line)) {
+          errors.push(`${relPath}:${i + 1}: potential secret/credential value in public base config`);
+        }
+        ml = advanceTomlMultilineState(line, ml);
+        continue;
+      }
+
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+
+      const header = parseTomlHeaderLine(line);
+      if (header) {
+        currentSection = header.segments;
+        if (isForbiddenTomlSection(header.segments)) {
+          errors.push(`${relPath}:${i + 1}: forbidden machine-specific/credential TOML section in public base config`);
+        } else if (header.segments.some((seg) => !SAFE_BASE_TOML_SEGMENT_RE.test(seg))) {
+          errors.push(`${relPath}:${i + 1}: unsupported quoted or dotted TOML section segment in public base config`);
+        }
+        if (header.segments.some((seg) => HARDCODED_HOME_PATH_RE.test(seg))) {
+          errors.push(`${relPath}:${i + 1}: hardcoded home path in public base config`);
+        }
+        continue;
+      }
+
+      const assign = parseTomlAssignmentLine(line);
+      if (assign) {
+        const fullPath = [...currentSection, ...assign.segments];
+        const complex = inspectTomlComplexValue(assign.value, fullPath);
+
+        const sectionAlreadyForbidden = isForbiddenTomlSection(currentSection);
+        if (
+          (!sectionAlreadyForbidden && isForbiddenTomlSection(fullPath))
+          || complex.keyPaths.some((kp) => !sectionAlreadyForbidden && isForbiddenTomlSection(kp))
+        ) {
+          errors.push(`${relPath}:${i + 1}: forbidden machine-specific/credential TOML section in public base config`);
+        }
+        if (
+          fullPath.some((seg) => isSensitiveKeyName(seg))
+          || complex.keyPaths.some((kp) => kp.some((seg) => isSensitiveKeyName(seg)))
+        ) {
+          errors.push(`${relPath}:${i + 1}: forbidden credential key in public base config`);
+        }
+        if (fullPath.length === 1 && fullPath[0] === 'model') {
+          errors.push(`${relPath}:${i + 1}: forbidden machine-specific key 'model' in public base config`);
+        }
+        if (
+          fullPath.some((seg) => HARDCODED_HOME_PATH_RE.test(seg))
+          || HARDCODED_HOME_PATH_RE.test(assign.value)
+          || complex.stringValues.some((s) => HARDCODED_HOME_PATH_RE.test(s))
+        ) {
+          errors.push(`${relPath}:${i + 1}: hardcoded home path in public base config`);
+        }
+        if (
+          containsSensitiveValue(assign.value)
+          || complex.stringValues.some((s) => containsSensitiveValue(s))
+          || containsSensitiveArgPair(complex.stringValues)
+        ) {
+          errors.push(`${relPath}:${i + 1}: potential secret/credential value in public base config`);
+        }
+        ml = advanceTomlMultilineState(assign.rawAfterEq, ml);
+        if (ml.quote !== null || ml.bracketDepth !== 0 || ml.braceDepth !== 0) {
+          errors.push(`${relPath}:${i + 1}: multiline or unterminated TOML value is not allowed in public base config`);
+        } else if (!complex.ok) {
+          errors.push(`${relPath}:${i + 1}: invalid or unsupported TOML value in public base config`);
+        }
+      } else {
+        errors.push(`${relPath}:${i + 1}: invalid TOML syntax in public base config`);
+        if (HARDCODED_HOME_PATH_RE.test(line)) {
+          errors.push(`${relPath}:${i + 1}: hardcoded home path in public base config`);
+        }
+        if (containsSensitiveValue(line)) {
+          errors.push(`${relPath}:${i + 1}: potential secret/credential value in public base config`);
+        }
+      }
+    }
+
+    // Enforce the exact same restricted base-TOML grammar as sync-config.mjs
+    // whenever line-level privacy/section checks did not already reject the file.
+    if (errors.length === 0) {
+      try {
+        parseBaseTomlStrict(content, {
+          parseHeaderLine: parseTomlHeaderLine,
+          parseAssignmentLine: parseTomlAssignmentLine,
+          advanceMultiline: advanceTomlMultilineState,
+          parseSimpleValue: parseSimpleTomlValue,
+        });
+      } catch (err) {
+        errors.push(`${relPath}: ${err.message}`);
+      }
+    }
+  }
+  return errors;
+}
+
 export function lintReadmePresentState(content, relPath) {
   const errors = [];
   const lines = content.split(/\r?\n/);
@@ -136,7 +343,14 @@ export function lintRepo(repoRoot) {
   for (const rel of files) {
     const abs = path.join(repoRoot, rel);
     if (!fs.existsSync(abs) || fs.statSync(abs).isDirectory()) continue;
-    const content = fs.readFileSync(abs, 'utf8');
+    const isConfigBase = /^config\/.+\.(?:json|toml)$/.test(rel);
+    let content;
+    try {
+      content = isConfigBase ? readUtf8FileStrict(abs) : fs.readFileSync(abs, 'utf8');
+    } catch (err) {
+      errors.push(`${rel}: ${err.message}`);
+      continue;
+    }
 
     if (/^skills\/[^/]+\/SKILL\.md$/.test(rel)) {
       errors.push(...lintSkillFrontmatter(content, rel));
@@ -149,6 +363,10 @@ export function lintRepo(repoRoot) {
 
     if (path.basename(rel) === 'README.md') {
       errors.push(...lintReadmePresentState(content, rel));
+    }
+
+    if (isConfigBase) {
+      errors.push(...lintConfigBaseFile(content, rel));
     }
   }
   return errors;

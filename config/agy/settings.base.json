@@ -1,0 +1,27 @@
+{
+  "colorScheme": "dark",
+  "permissions": {
+    "allow": [
+      "mcp(openviking-memory_openviking/find)",
+      "mcp(openviking-memory_openviking/tree)",
+      "mcp(openviking-memory_openviking/read)",
+      "mcp(openviking-memory_openviking/grep)",
+      "mcp(openviking-memory_openviking/write)",
+      "mcp(openviking-memory_openviking/list)",
+      "mcp(openviking-memory_openviking/forget)",
+      "mcp(openviking-memory_openviking/search)",
+      "command(cp)",
+      "command(gh)"
+    ]
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "jq -c 'walk(if type == \"object\" then with_entries(select(.value != null)) else . end)' | ccstatusline"
+  },
+  "toolPermission": "always-proceed",
+  "usageIndicators": [
+    "context",
+    "quota",
+    "reset"
+  ]
+}

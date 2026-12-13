@@ -1,0 +1,10 @@
+{
+  "recallPeerScope": "actor",
+  "sessionStartMaxBytes": 0,
+  "recallQueryExpansion": "off",
+  "skillCatalog": false,
+  "autoRecall": false,
+  "claude_code": {
+    "autoCapture": false
+  }
+}

@@ -51,9 +51,18 @@ bash /tmp/openviking-install/examples/memory-plugin-shared/install.sh \
     "sessionStartMaxBytes": 0,
     "recallQueryExpansion": "off",
     "skillCatalog": false,
-    "autoRecall": false
+    "autoRecall": false,
+    "claude_code": {
+      "autoCapture": false
+    }
   }
 }
+```
+
+可直接使用仓库提供的基线文件 [plugin.base.json](plugin.base.json) 与同步脚本自动合并 `plugin` 段（仅更新 `plugin`，保留目标机原有 `url` 与 `api_key`，权限强制 `0600`）：
+
+```bash
+node scripts/sync-config.mjs --only openviking --apply
 ```
 
 确保凭据文件权限最小化：
@@ -71,6 +80,7 @@ chmod 600 ~/.openviking/ovcli.conf
 | `recallQueryExpansion` | `"off"` | `"auto"` | 关闭每轮召回时的同步 VLM 查询扩写（活跃会话下默认会触发服务端意图分析，默认超时上限 5 秒，可能增加每轮延迟） |
 | `skillCatalog` | `false` | `true` | 启动时不请求 `GET /api/v1/skills`（Skills 由独立渠道管理时省去多余启动请求） |
 | `autoRecall` | `false` | `true` | 关闭每轮提问时的同步自动召回；保留 `SessionStart` 启动注入、后台异步 `Stop` 采集，以及按需调用 OpenViking MCP `find` / `search` / `read` |
+| `claude_code.autoCapture` | `false` | `true` | 仅关闭 Claude Code 的自动写记忆 hooks（`Stop` / `PreCompact` / `SessionEnd` / `SubagentStop` 及 `SessionStart` 离线队列重放），保留其读记忆能力；不影响 Codex 与 Antigravity 的自动写入 |
 
 ## 4. 关闭宿主原生自动记忆
 
