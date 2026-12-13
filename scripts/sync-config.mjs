@@ -607,7 +607,7 @@ function readJsonFileStrict(filePath, { allowEmpty = true } = {}) {
     if (!allowEmpty) {
       throw new Error(`Target file at ${filePath} is empty; configure it before syncing`);
     }
-    return { exists: true, data: {}, raw, mode: lstat.mode & 0o777 };
+    return { exists: true, data: {}, raw, mode: lstat.mode & 0o7777 };
   }
   try {
     const parsed = JSON.parse(raw);
@@ -616,7 +616,7 @@ function readJsonFileStrict(filePath, { allowEmpty = true } = {}) {
     }
     validateJsonIntegrity(raw, filePath, { rejectDuplicateKeys: true, rejectUnsafeNumbers: true });
     assertValidJsonUnicode(parsed, filePath);
-    return { exists: true, data: parsed, raw, mode: lstat.mode & 0o777 };
+    return { exists: true, data: parsed, raw, mode: lstat.mode & 0o7777 };
   } catch (err) {
     if (err.message === 'root value must be a JSON object') {
       throw new Error(`Failed to parse JSON at ${filePath}: root value must be a JSON object`);
@@ -624,8 +624,7 @@ function readJsonFileStrict(filePath, { allowEmpty = true } = {}) {
     if (
       err.message.startsWith('Invalid Unicode:')
       || err.message.startsWith('Duplicate JSON key')
-      || err.message.startsWith('Unsupported non-finite JSON number')
-      || err.message.startsWith('Unsafe 64-bit integer')
+      || err.message.startsWith('Precision-losing JSON number')
     ) {
       throw err;
     }
@@ -816,7 +815,8 @@ function writeFileAtomic(filePath, content, { mode, backup = false } = {}) {
 }
 
 function formatOctalMode(mode) {
-  return `0${(mode & 0o777).toString(8).padStart(3, '0')}`;
+  const bits = mode & 0o7777;
+  return `0${bits.toString(8).padStart(bits > 0o777 ? 4 : 3, '0')}`;
 }
 
 function planJsonTarget({
@@ -892,7 +892,7 @@ function planCodexTarget({ targetPath, baseTomlPath, localOverlay, backup }) {
   const baseText = readRequiredBaseToml(baseTomlPath);
   const existingStat = assertNotSymlink(targetPath);
   const exists = Boolean(existingStat);
-  const existingMode = existingStat ? existingStat.mode & 0o777 : null;
+  const existingMode = existingStat ? existingStat.mode & 0o7777 : null;
   const existingText = exists ? readUtf8FileStrict(targetPath) : '';
   const overlaySections = localOverlay ? codexOverlayToSections(localOverlay) : new Map();
   const { content, changed: contentChanged, changes } = mergeCodexToml(existingText, baseText, overlaySections);

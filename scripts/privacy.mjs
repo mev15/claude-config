@@ -47,12 +47,57 @@ export function assertValidJsonUnicode(node, label = 'JSON') {
   }
 }
 
+function parseDecimalToExact(raw) {
+  const s = raw.trim();
+  const neg = s.startsWith('-');
+  const body = neg || s.startsWith('+') ? s.slice(1) : s;
+  const [mantissaRaw, expRaw] = body.split(/[eE]/);
+  const exp = expRaw ? parseInt(expRaw, 10) : 0;
+  const dotIdx = mantissaRaw.indexOf('.');
+  let digitsStr;
+  let fracLen;
+  if (dotIdx >= 0) {
+    digitsStr = mantissaRaw.slice(0, dotIdx) + mantissaRaw.slice(dotIdx + 1);
+    fracLen = mantissaRaw.length - dotIdx - 1;
+  } else {
+    digitsStr = mantissaRaw;
+    fracLen = 0;
+  }
+  const trimmed = digitsStr.replace(/^0+/, '');
+  if (!trimmed) {
+    return { neg: false, digits: 0n, scale: 0 };
+  }
+  const stripped = trimmed.replace(/0+$/, '');
+  const trailingZeros = trimmed.length - stripped.length;
+  return {
+    neg,
+    digits: BigInt(stripped),
+    scale: exp - fracLen + trailingZeros,
+  };
+}
+
+/**
+ * Exact mathematical check for whether a JSON number literal survives
+ * `JSON.parse` + `JSON.stringify` without any precision loss, overflow, or underflow.
+ * Guarantees idempotency: any accepted value's serialized form is also accepted.
+ */
+export function isLosslessJsonNumber(rawToken) {
+  const num = Number(rawToken);
+  if (!Number.isFinite(num)) return false;
+  const orig = parseDecimalToExact(rawToken);
+  const roundTripped = parseDecimalToExact(JSON.stringify(num));
+  return (
+    orig.neg === roundTripped.neg
+    && orig.digits === roundTripped.digits
+    && orig.scale === roundTripped.scale
+  );
+}
+
 /**
  * Linearly scan syntactically valid JSON text to detect:
- *  - duplicate keys within the same object (after JSON string decoding)
- *  - numbers that cannot be losslessly represented in IEEE-754 JS numbers
- *    (non-finite floats like `1e400`, unsafe integers outside ±(2^53-1), or
- *    numbers whose numeric value loses precision on round-trip).
+ *  - duplicate keys within the same object (after JSON string decoding), reporting
+ *    safe offset metadata without echoing raw credential-bearing keys
+ *  - numbers that cannot be losslessly represented in IEEE-754 JS numbers.
  */
 export function validateJsonIntegrity(rawText, filePath, { rejectDuplicateKeys = true, rejectUnsafeNumbers = false } = {}) {
   const src = String(rawText || '');
@@ -74,7 +119,7 @@ export function validateJsonIntegrity(rawText, filePath, { rejectDuplicateKeys =
       }
       if (ch === '"') {
         i++;
-        return JSON.parse(src.slice(start, i));
+        return { value: JSON.parse(src.slice(start, i)), start };
       }
       i++;
     }
@@ -99,10 +144,10 @@ export function validateJsonIntegrity(rawText, filePath, { rejectDuplicateKeys =
       }
       while (i < len) {
         skipWs();
-        const key = readJsonString();
+        const { value: key, start: keyStart } = readJsonString();
         if (rejectDuplicateKeys) {
           if (seenKeys.has(key)) {
-            throw new Error(`Duplicate JSON key '${key}' in ${filePath}`);
+            throw new Error(`Duplicate JSON key at offset ${keyStart} in ${filePath}`);
           }
           seenKeys.add(key);
         }
@@ -149,20 +194,8 @@ export function validateJsonIntegrity(rawText, filePath, { rejectDuplicateKeys =
     while (i < len && !/[\s,\]}:]/.test(src[i])) i++;
     const tok = src.slice(start, i);
     if (rejectUnsafeNumbers && /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(tok)) {
-      const num = Number(tok);
-      if (!Number.isFinite(num)) {
-        throw new Error(`Unsupported non-finite JSON number in ${filePath} cannot be losslessly round-tripped`);
-      }
-      if (!tok.includes('.') && !tok.includes('e') && !tok.includes('E')) {
-        if (!Number.isSafeInteger(num)) {
-          throw new Error(`Unsafe 64-bit integer in ${filePath} cannot be losslessly preserved by JSON.parse`);
-        }
-      } else {
-        const mantissa = tok.split(/[eE]/)[0].replace(/^-/, '').replace('.', '');
-        const sigDigits = mantissa.replace(/^0+/, '').replace(/0+$/, '');
-        if ((num === 0 && sigDigits.length > 0) || sigDigits.length > 15) {
-          throw new Error(`Precision-losing JSON number in ${filePath} cannot be losslessly preserved by JSON.parse`);
-        }
+      if (!isLosslessJsonNumber(tok)) {
+        throw new Error(`Precision-losing JSON number at offset ${start} in ${filePath} cannot be losslessly preserved`);
       }
     }
   };
@@ -306,8 +339,10 @@ const URL_SENSITIVE_QUERY_RE =
 const INLINE_SECRET_VALUE_RE =
   /(?:\bsk-(?:ant-)?[A-Za-z0-9_-]{10,}\b|\bghp_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bAKIA[0-9A-Z]{16}\b|\bBearer\s+(?!<)[A-Za-z0-9._-]{12,}\b)/i;
 
-const HEADER_KV_IN_STR_RE = /(?:^|[\s"';])([A-Za-z][A-Za-z0-9_-]*)\s*:\s*([^\s"';]+)/g;
-const HTTP_HEADER_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
+const HEADER_KV_IN_STR_RE = /(?:^|[\s"';])([A-Za-z][!#$%&'*+\-.^_`|~0-9A-Za-z]*)\s*:\s*([^\s"';]+)/g;
+// RFC 7230 token characters for HTTP header field names (forbids spaces/parens like `Bash(gh secret`)
+const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const PURE_WILDCARD_VAL_RE = /^\*+\)?$/;
 
 function isPlaceholderVal(raw) {
   const unquoted = String(raw || '').replace(/^["']|["']$/g, '').trim();
@@ -347,9 +382,11 @@ export function tokenizeShellLike(str) {
       else cur += ch;
       continue;
     }
-    if (/\s/.test(ch) || ch === ';' || ch === '|' || ch === '&') {
+    if (/\s/.test(ch) || ch === ';' || ch === '|' || ch === '&' || ch === '(' || ch === ')' || ch === '`') {
       if (inToken) {
-        tokens.push(cur);
+        // Strip leading `$` from `$(...)` command substitution before flushing
+        const flushed = ch === '(' && cur.endsWith('$') ? cur.slice(0, -1) : cur;
+        if (flushed) tokens.push(flushed);
         cur = '';
         inToken = false;
       }
@@ -383,10 +420,10 @@ export function isSensitiveCliFlag(flag) {
   if (!name || name.includes('=')) return false;
   if (name.toLowerCase() === 'header') return true;
   if (isSensitiveKeyName(name)) return true;
-  // Cover CLI flags carrying `auth` (e.g. `--registry-auth`, `--custom-auth`, `--server-auth`)
-  // without broadening JSON object key matching for containers like `customAuth`.
+  // Cover CLI flags ending in `auth` (e.g. `--auth`, `--registry-auth`, `--custom-auth`, `--server-auth`)
+  // without false-matching non-secret config flags like `--auth-mode` or `--auth-provider`.
   const words = splitKeyWords(name);
-  return words.includes('auth');
+  return words.length > 0 && words[words.length - 1] === 'auth';
 }
 
 function isSensitiveHeaderSpec(headerText) {
@@ -397,7 +434,7 @@ function isSensitiveHeaderSpec(headerText) {
   // HTTP header names must be RFC 7230 tokens (no spaces/parens like `Bash(gh secret:*)`).
   if (!HTTP_HEADER_NAME_RE.test(hName)) return false;
   const hVal = headerText.slice(idx + 1).trim();
-  if (!hVal || hVal.startsWith('*') || hVal.startsWith('//')) return false;
+  if (!hVal || PURE_WILDCARD_VAL_RE.test(hVal) || hVal.startsWith('//')) return false;
   return !isPlaceholderVal(hVal) && isSensitiveKeyName(hName);
 }
 
@@ -443,7 +480,7 @@ function hasDynamicSensitivePattern(value, depth = 0) {
   HEADER_KV_IN_STR_RE.lastIndex = 0;
   let m;
   while ((m = HEADER_KV_IN_STR_RE.exec(value)) !== null) {
-    if (m[2].startsWith('//') || m[2].startsWith('*')) continue;
+    if (m[2].startsWith('//') || PURE_WILDCARD_VAL_RE.test(m[2])) continue;
     if (!isPlaceholderVal(m[2]) && isSensitiveKeyName(m[1])) return true;
   }
 

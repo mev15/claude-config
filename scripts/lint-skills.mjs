@@ -168,9 +168,13 @@ export function lintConfigBaseFile(content, relPath) {
       }
       if (node && typeof node === 'object') {
         for (const [k, v] of Object.entries(node)) {
-          const nextPath = keyPath ? `${keyPath}.${k}` : k;
+          const safeKeyLabel = containsSensitiveValue(k) ? '<redacted-key>' : k;
+          const nextPath = keyPath ? `${keyPath}.${safeKeyLabel}` : safeKeyLabel;
           if (FORBIDDEN_MACHINE_JSON_KEYS.has(k.toLowerCase()) || isSensitiveKeyName(k)) {
             errors.push(`${relPath}: forbidden secret/machine-specific key '${nextPath}' in public base config`);
+          }
+          if (containsSensitiveValue(k)) {
+            errors.push(`${relPath}: potential secret/credential embedded in key '${nextPath}'`);
           }
           if (HARDCODED_HOME_PATH_RE.test(k)) {
             errors.push(`${relPath}: hardcoded home path in key '${nextPath}'`);
