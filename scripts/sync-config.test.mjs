@@ -22,6 +22,20 @@ function makeTempHome(t, prefix = 'sync-config-test-') {
   return dir;
 }
 
+function listTree(root) {
+  const entries = [];
+  const walk = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = path.join(dir, ent.name);
+      const rel = path.relative(root, full);
+      entries.push(ent.isDirectory() ? `${rel}/` : rel);
+      if (ent.isDirectory()) walk(full);
+    }
+  };
+  walk(root);
+  return entries;
+}
+
 function seedTargetHome(home, { ovMode = 0o600, agyMode = 0o600, codexMode = 0o600 } = {}) {
   const claudePath = path.join(home, '.claude', 'settings.json');
   fs.mkdirSync(path.dirname(claudePath), { recursive: true });
@@ -286,6 +300,7 @@ test('syncConfigs dry-run leaves all existing files, permissions, and directorie
     ino: fs.statSync(fp).ino,
   }));
 
+  const treeBefore = listTree(tmpHome);
   const dry = syncConfigs({ repoRoot: REPO_ROOT, home: tmpHome, apply: false, backup: true });
   assert.deepEqual(
     dry.results.map((r) => [r.name, r.status]),
@@ -298,14 +313,18 @@ test('syncConfigs dry-run leaves all existing files, permissions, and directorie
     ],
   );
 
-  // Every existing file must be byte-identical with identical mode & inode, and no new files/backups created
+  // Pre-existing credentials must never leak into dry-run summary output
+  const drySummary = dry.results.flatMap((r) => r.changes).join('\n');
+  assert.equal(drySummary.includes(paths.fakeOvKey), false);
+  assert.equal(drySummary.includes('dummy-auth-value'), false);
+
+  // Every existing file must be byte-identical with identical mode & inode, and entire directory tree unchanged
   for (const snap of before) {
     assert.equal(fs.readFileSync(snap.fp, 'utf8'), snap.content);
     assert.equal(fs.statSync(snap.fp).mode & 0o777, snap.mode);
     assert.equal(fs.statSync(snap.fp).ino, snap.ino);
   }
-  assert.equal(fs.existsSync(paths.agyConfigPath), false);
-  assert.deepEqual(fs.readdirSync(path.dirname(paths.ovPath)), ['ovcli.conf']);
+  assert.deepEqual(listTree(tmpHome), treeBefore);
 });
 
 test('syncConfigs apply merges all targets losslessly and second apply performs zero writes', (t) => {
@@ -361,6 +380,7 @@ test('syncConfigs apply merges all targets losslessly and second apply performs 
     ino: fs.statSync(fp).ino,
   }));
 
+  const treeBeforeSecond = listTree(tmpHome);
   const second = syncConfigs({ repoRoot: REPO_ROOT, home: tmpHome, apply: true, backup: true });
   assert.deepEqual(
     second.results.map((r) => [r.name, r.status]),
@@ -376,7 +396,7 @@ test('syncConfigs apply merges all targets losslessly and second apply performs 
     assert.equal(fs.readFileSync(snap.fp, 'utf8'), snap.content);
     assert.equal(fs.statSync(snap.fp).ino, snap.ino, `file should not be rewritten when unchanged: ${snap.fp}`);
   }
-  assert.deepEqual(fs.readdirSync(path.dirname(paths.ovPath)), ['ovcli.conf']);
+  assert.deepEqual(listTree(tmpHome), treeBeforeSecond);
 });
 
 test('syncConfigs tightens loose permissions to 0600 on updated files, backups, and newly created sensitive configs', (t) => {
@@ -408,12 +428,16 @@ test('syncConfigs tightens loose permissions to 0600 on updated files, backups, 
 test('syncConfigs redacts modified and newly added sensitive fields in JSON and TOML diffs while saving raw values on disk', (t) => {
   const tmpHome = makeTempHome(t, 'sync-config-redact-');
 
-  // Existing files with old sensitive values
+  // Existing files with old sensitive values (top-level + nested inside existing object)
   const claudePath = path.join(tmpHome, '.claude', 'settings.json');
   fs.mkdirSync(path.dirname(claudePath), { recursive: true });
   fs.writeFileSync(
     claudePath,
-    JSON.stringify({ api_key: 'old-claude-secret', theme: 'light' }, null, 2),
+    JSON.stringify({
+      api_key: 'old-claude-secret',
+      customAuth: { access_token: 'old-nested-token' },
+      theme: 'light',
+    }, null, 2),
   );
 
   const codexPath = path.join(tmpHome, '.codex', 'config.toml');
@@ -430,6 +454,7 @@ test('syncConfigs redacts modified and newly added sensitive fields in JSON and 
     JSON.stringify({
       claude: {
         api_key: 'new-claude-secret',
+        customAuth: { access_token: 'new-nested-token' },
         env: { CUSTOM_TOKEN: 'added-claude-token' },
       },
       codex: {
@@ -457,6 +482,8 @@ test('syncConfigs redacts modified and newly added sensitive fields in JSON and 
   for (const secret of [
     'old-claude-secret',
     'new-claude-secret',
+    'old-nested-token',
+    'new-nested-token',
     'added-claude-token',
     'old-codex-secret',
     'new-codex-secret',
@@ -465,9 +492,12 @@ test('syncConfigs redacts modified and newly added sensitive fields in JSON and 
     assert.equal(combined.includes(secret), false, `secret leaked in diff output: ${secret}`);
   }
 
-  // Redacted placeholders must be shown for sensitive keys, while ordinary diffs remain visible
+  // Redacted placeholders must be shown for modified keys and newly added nested objects, while ordinary diffs remain visible
   assert.match(claudeChanges, /~ api_key: <redacted>/);
-  assert.match(claudeChanges, /~ env\.CUSTOM_TOKEN: <redacted>/);
+  assert.match(claudeChanges, /~ customAuth\.access_token: <redacted>/);
+  const envLine = claudeChanges.split('\n').find((line) => line.startsWith('+ env = '));
+  assert.ok(envLine, `expected newly added env summary line, got:\n${claudeChanges}`);
+  assert.equal(JSON.parse(envLine.slice('+ env = '.length)).CUSTOM_TOKEN, '<redacted>');
   assert.match(claudeChanges, /~ theme: "light" -> "dark"/);
   assert.match(codexChanges, /~ api_key: <redacted> -> <redacted>/);
   assert.match(codexChanges, /\+ bearer_token = <redacted>/);
@@ -484,6 +514,7 @@ test('syncConfigs redacts modified and newly added sensitive fields in JSON and 
 
   const claudeDisk = JSON.parse(fs.readFileSync(claudePath, 'utf8'));
   assert.equal(claudeDisk.api_key, 'new-claude-secret');
+  assert.equal(claudeDisk.customAuth.access_token, 'new-nested-token');
   assert.equal(claudeDisk.env.CUSTOM_TOKEN, 'added-claude-token');
 
   const codexDisk = fs.readFileSync(codexPath, 'utf8');
@@ -545,8 +576,11 @@ test('syncConfigs applies --local overlay with higher precedence than base confi
     }),
   );
 
-  // Verify --local and --home parsing integrates cleanly with syncConfigs
+  // Verify --local and --home parsing integrates cleanly with syncConfigs,
+  // and guard against any parseArgs regression writing to real os.homedir().
   const opts = parseArgs(['--apply', '--only', 'agy,codex,openviking', '--local', localFile, '--home', tmpHome]);
+  assert.equal(opts.home, path.resolve(tmpHome));
+  assert.equal(opts.localPath, path.resolve(localFile));
   syncConfigs({
     repoRoot: REPO_ROOT,
     home: opts.home,
@@ -612,13 +646,37 @@ test('planHookSyncCommands respects missing herdr, partial host installs, missin
   );
   assert.ok(noPluginPlan.notes.some((n) => /Codex OpenViking plugin not yet installed/.test(n)));
 
-  // 3. Seed installed OV plugins for claude and codex, plus all binaries present
+  // 2b. Plugin registry / codex config exist with OTHER plugins, but NOT openviking-memory -> still skip OV updates
   fs.mkdirSync(path.join(tmpHome, '.claude', 'plugins'), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmpHome, '.claude', 'plugins', 'installed_plugins.json'),
+    JSON.stringify({ plugins: { 'typescript-lsp@claude-plugins-official': [] } }),
+  );
+  fs.mkdirSync(path.join(tmpHome, '.codex'), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmpHome, '.codex', 'config.toml'),
+    'approval_policy = "on-request"\n[plugins."other-plugin@other"]\nenabled = true\n',
+  );
+  const otherPluginsPlan = planHookSyncCommands({
+    targets: ['claude', 'codex', 'agy'],
+    home: tmpHome,
+    hasCmd: (c) => ['herdr', 'claude', 'codex'].includes(c),
+  });
+  assert.deepEqual(
+    otherPluginsPlan.actions.map((a) => [a.cmd, a.args]),
+    [
+      ['herdr', ['integration', 'install', 'claude']],
+      ['herdr', ['integration', 'install', 'codex']],
+    ],
+  );
+  assert.ok(otherPluginsPlan.notes.some((n) => /Claude OpenViking plugin not yet installed/.test(n)));
+  assert.ok(otherPluginsPlan.notes.some((n) => /Codex OpenViking plugin not yet installed/.test(n)));
+
+  // 3. Seed installed OV plugins for claude and codex, plus all binaries present
   fs.writeFileSync(
     path.join(tmpHome, '.claude', 'plugins', 'installed_plugins.json'),
     JSON.stringify({ plugins: { 'openviking-memory@openviking': [] } }),
   );
-  fs.mkdirSync(path.join(tmpHome, '.codex'), { recursive: true });
   fs.writeFileSync(
     path.join(tmpHome, '.codex', 'config.toml'),
     '[plugins."openviking-memory@openviking"]\nenabled = true\n',
