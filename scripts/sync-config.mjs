@@ -21,7 +21,10 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   advanceTomlMultilineState,
+  containsSensitiveArgPair,
+  containsSensitiveValue,
   isSensitiveKeyName,
+  isValidTomlSingleLineValue,
   parseSimpleTomlValue,
   parseTomlAssignmentLine,
   parseTomlHeaderLine,
@@ -36,6 +39,7 @@ const SAFE_TOML_KEY_RE = /^[A-Za-z0-9_-]+$/;
 const SAFE_TOML_SECTION_RE = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
 const ALLOWED_LOCAL_TOP_KEYS = new Set(['claude', 'codex', 'agy', 'openviking']);
 const ALLOWED_LOCAL_AGY_KEYS = new Set(['settings', 'config']);
+const POSITIONAL_ARRAY_KEYS = new Set(['args', 'argv', 'commandargs']);
 
 function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
@@ -45,16 +49,35 @@ function isStringArray(v) {
   return Array.isArray(v) && v.every((item) => typeof item === 'string');
 }
 
+function isPositionalArgArray(key, arr) {
+  if (!Array.isArray(arr)) return false;
+  if (key && POSITIONAL_ARRAY_KEYS.has(String(key).toLowerCase())) return true;
+  if (containsSensitiveArgPair(arr)) return true;
+  // Arrays carrying repeated CLI flags (e.g. `["--header", "A", "--header", "B"]`) are positional.
+  const seenFlags = new Set();
+  for (const item of arr) {
+    if (typeof item === 'string' && /^--?[A-Za-z0-9][A-Za-z0-9_-]*$/.test(item)) {
+      if (seenFlags.has(item)) return true;
+      seenFlags.add(item);
+    }
+  }
+  return false;
+}
+
 /**
  * Deep-merge `patch` into `target` without mutating either input:
  *  - Plain objects merge recursively (target keys absent from patch are kept).
- *  - Arrays preserve existing `target` elements in order and append newly added
- *    `patch` items deduplicated by JSON signature (duplicate entries within a
- *    newly added patch array are also deduplicated).
+ *  - Set-like arrays preserve existing `target` elements in order and append
+ *    newly added `patch` items deduplicated by JSON signature.
+ *  - Positional CLI argument arrays (e.g. `args`, arrays with repeated flags or
+ *    `--token <val>` pairs) replace cleanly in full to preserve flag/value pairing.
  *  - Primitives overwrite target values.
  */
 export function mergeJson(target, patch) {
   if (Array.isArray(patch)) {
+    if (isPositionalArgArray(null, patch) || isPositionalArgArray(null, target)) {
+      return structuredClone(patch);
+    }
     const base = Array.isArray(target) ? target.map((item) => structuredClone(item)) : [];
     const seen = new Set(base.map((item) => JSON.stringify(item)));
     for (const item of patch) {
@@ -70,7 +93,9 @@ export function mergeJson(target, patch) {
     const out = isPlainObject(target) ? structuredClone(target) : {};
     for (const [key, value] of Object.entries(patch)) {
       if (value === undefined) continue;
-      if (Object.prototype.hasOwnProperty.call(out, key)) {
+      if (Array.isArray(value) && (isPositionalArgArray(key, value) || isPositionalArgArray(key, out[key]))) {
+        out[key] = structuredClone(value);
+      } else if (Object.prototype.hasOwnProperty.call(out, key)) {
         out[key] = mergeJson(out[key], value);
       } else if (Array.isArray(value)) {
         out[key] = mergeJson([], value);
@@ -154,6 +179,7 @@ function segmentsStartWith(longer, prefix) {
  */
 export function parseBaseToml(text) {
   const sections = new Map();
+  const seenTables = new Set();
   let current = '';
   let totalKeys = 0;
   const ensure = (sec) => {
@@ -172,10 +198,19 @@ export function parseBaseToml(text) {
       if (header.isArrayTable) {
         throw new Error(`Unsupported array-of-tables in base TOML at line ${i + 1}`);
       }
+      // Validate each segment individually BEFORE joining so quoted literal dots
+      // like `["projects.demo"]` can never collapse into nested `[projects.demo]`.
+      if (header.segments.some((seg) => !SAFE_TOML_KEY_RE.test(seg))) {
+        throw new Error(`Unsupported TOML section segment at line ${i + 1}`);
+      }
       const sec = sectionKey(header.segments);
       if (!SAFE_TOML_SECTION_RE.test(sec)) {
         throw new Error(`Unsupported TOML section name at line ${i + 1}`);
       }
+      if (seenTables.has(sec)) {
+        throw new Error(`Duplicate section '[${sec}]' in base TOML at line ${i + 1}`);
+      }
+      seenTables.add(sec);
       current = sec;
       ensure(current);
       continue;
@@ -263,6 +298,9 @@ function splitTomlBlocks(existingText, { strict = true } = {}) {
   }
 
   const blocks = [{ section: '', segments: [], isArrayTable: false, headerLine: null, entries: [] }];
+  const seenTables = new Set();
+  const seenKeys = new Set();
+  let curArrayKeys = null;
   let ml = { quote: null, bracketDepth: 0, braceDepth: 0 };
 
   for (let i = 0; i < rawLines.length; i++) {
@@ -285,6 +323,16 @@ function splitTomlBlocks(existingText, { strict = true } = {}) {
 
     const header = parseTomlHeaderLine(line);
     if (header) {
+      if (strict && !header.isArrayTable) {
+        const tableSig = JSON.stringify(header.segments);
+        if (seenTables.has(tableSig)) {
+          throw new Error(`Invalid TOML: duplicate table at line ${i + 1}`);
+        }
+        seenTables.add(tableSig);
+        curArrayKeys = null;
+      } else if (header.isArrayTable) {
+        curArrayKeys = new Set();
+      }
       blocks.push({
         section: header.isArrayTable ? null : sectionKey(header.segments),
         segments: header.segments,
@@ -305,7 +353,28 @@ function splitTomlBlocks(existingText, { strict = true } = {}) {
         throw new Error(`Invalid TOML syntax at line ${i + 1}`);
       }
       const multilineStart = nextMl.quote !== null || nextMl.bracketDepth > 0 || nextMl.braceDepth > 0;
-      blocks[blocks.length - 1].entries.push({ line, continuation: false, assign, multilineStart });
+      if (strict && !multilineStart && !assign.value.startsWith('"""') && !assign.value.startsWith("'''")) {
+        if (!isValidTomlSingleLineValue(assign.value)) {
+          throw new Error(`Invalid TOML value at line ${i + 1}`);
+        }
+      }
+      const curBlock = blocks[blocks.length - 1];
+      if (strict) {
+        if (curBlock.isArrayTable && curArrayKeys) {
+          const localSig = JSON.stringify(assign.segments);
+          if (curArrayKeys.has(localSig)) {
+            throw new Error(`Invalid TOML: duplicate key at line ${i + 1}`);
+          }
+          curArrayKeys.add(localSig);
+        } else {
+          const keySig = JSON.stringify([...curBlock.segments, ...assign.segments]);
+          if (seenKeys.has(keySig)) {
+            throw new Error(`Invalid TOML: duplicate key at line ${i + 1}`);
+          }
+          seenKeys.add(keySig);
+        }
+      }
+      curBlock.entries.push({ line, continuation: false, assign, multilineStart });
       ml = nextMl;
       continue;
     }
@@ -519,6 +588,10 @@ export function mergeCodexToml(existingText, baseText, overlaySections = new Map
     for (const ent of b.entries) outLines.push(ent.line);
   }
   const content = outLines.length > 0 ? `${outLines.join('\n')}\n` : '';
+  // Self-validate candidate TOML output before returning to Phase 2 write
+  if (content) {
+    splitTomlBlocks(content, { strict: true });
+  }
   return { content, changed: content !== existingText, changes };
 }
 
@@ -549,12 +622,26 @@ function summarizeJsonDiff(before, after, prefix = '') {
     } else if (isPlainObject(bv) && isPlainObject(av)) {
       changes.push(...summarizeJsonDiff(bv, av, label));
     } else if (Array.isArray(bv) && Array.isArray(av)) {
-      const beforeSigs = new Set(bv.map((x) => JSON.stringify(x)));
-      const added = av.filter((x) => !beforeSigs.has(JSON.stringify(x)));
-      if (added.length > 0) {
-        changes.push(`+ ${label} (+${added.length}): ${JSON.stringify(redactJson(added))}`);
-      } else if (JSON.stringify(bv) !== JSON.stringify(av)) {
+      if (JSON.stringify(bv) === JSON.stringify(av)) continue;
+      if (
+        containsSensitiveArgPair(bv)
+        || containsSensitiveArgPair(av)
+        || bv.some((x) => containsSensitiveValue(x))
+        || av.some((x) => containsSensitiveValue(x))
+      ) {
+        changes.push(`~ ${label}: <redacted>`);
+      } else if (isPositionalArgArray(k, bv) || isPositionalArgArray(k, av)) {
         changes.push(`~ ${label} = ${JSON.stringify(redactJson(av))}`);
+      } else {
+        const safeBefore = redactJson(bv);
+        const safeAfter = redactJson(av);
+        const beforeSigs = new Set(safeBefore.map((x) => JSON.stringify(x)));
+        const added = safeAfter.filter((x) => !beforeSigs.has(JSON.stringify(x)));
+        if (added.length > 0 && added.length === safeAfter.length - safeBefore.length) {
+          changes.push(`+ ${label} (+${added.length}): ${JSON.stringify(added)}`);
+        } else {
+          changes.push(`~ ${label} = ${JSON.stringify(safeAfter)}`);
+        }
       }
     } else if (JSON.stringify(bv) !== JSON.stringify(av)) {
       changes.push(`~ ${label}: ${JSON.stringify(redactJson(bv))} -> ${JSON.stringify(redactJson(av))}`);

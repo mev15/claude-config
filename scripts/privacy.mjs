@@ -34,11 +34,16 @@ const SENSITIVE_SINGLE_WORDS = new Set([
   'cookie',
   'cookies',
   'apikey',
+  'authkey',
   'authtoken',
   'accesstoken',
+  'accesskey',
   'refreshtoken',
+  'bearertoken',
   'privatekey',
   'clientsecret',
+  'sessionkey',
+  'signingkey',
   'headers',
 ]);
 
@@ -52,7 +57,15 @@ const SENSITIVE_WORD_PAIRS = [
   ['signing', 'key'],
   ['encryption', 'key'],
   ['http', 'headers'],
+  ['x', 'auth'],
+  ['proxy', 'auth'],
+  ['basic', 'auth'],
+  ['bearer', 'auth'],
+  ['api', 'auth'],
+  ['http', 'auth'],
 ];
+
+const ENV_AUTH_KEY_RE = /^(?:[A-Z0-9]+_)*AUTH(?:_[A-Z0-9]+)*$/;
 
 /**
  * Split camelCase / PascalCase / snake_case / kebab-case identifiers into
@@ -72,8 +85,14 @@ export function splitKeyWords(key) {
  * Exempts only genuine token-metric names (e.g. `recallTokenBudget`, `commitTokenThreshold`).
  */
 export function isSensitiveKeyName(key) {
-  const words = splitKeyWords(key);
+  const raw = String(key || '').trim();
+  const words = splitKeyWords(raw);
   if (words.length === 0) return false;
+
+  // Standalone `auth` or UPPER_SNAKE env-style `*AUTH*` (without catching camelCase container objects like `customAuth`)
+  if ((words.length === 1 && words[0] === 'auth') || ENV_AUTH_KEY_RE.test(raw)) {
+    return true;
+  }
 
   const isTokenMetric =
     words.includes('token')
@@ -415,7 +434,6 @@ export function parseSimpleTomlValue(rawValue) {
     if (!items) return { ok: false };
     const values = [];
     for (const part of items) {
-      if (!part) continue;
       const parsed = parseSimpleTomlValue(part);
       if (!parsed.ok) return { ok: false };
       values.push(parsed.value);
@@ -425,7 +443,50 @@ export function parseSimpleTomlValue(rawValue) {
   return { ok: false };
 }
 
-function splitTopLevelTomlList(inner) {
+const TOML_DATETIME_RE =
+  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$|^\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+
+/**
+ * Validate whether a single-line TOML value expression is syntactically valid
+ * (primitives, RFC3339 date/time, arrays, or inline tables with valid nested values).
+ */
+export function isValidTomlSingleLineValue(rawValue) {
+  const s = String(rawValue || '').trim();
+  if (!s) return false;
+  if (parseSimpleTomlValue(s).ok) return true;
+  if (TOML_DATETIME_RE.test(s)) return true;
+
+  if (s.startsWith('[') && s.endsWith(']')) {
+    const inner = s.slice(1, -1).trim();
+    if (!inner) return true;
+    const items = splitTopLevelTomlList(inner);
+    if (!items) return false;
+    return items.every((item) => isValidTomlSingleLineValue(item));
+  }
+
+  if (s.startsWith('{') && s.endsWith('}')) {
+    const inner = s.slice(1, -1).trim();
+    if (!inner) return true;
+    // TOML inline tables forbid trailing commas
+    const pairs = splitTopLevelTomlList(inner, { allowTrailingComma: false });
+    if (!pairs) return false;
+    const seen = new Set();
+    for (const pair of pairs) {
+      const lhs = readTomlKeyPath(pair, 0, '=');
+      if (!lhs) return false;
+      const sig = JSON.stringify(lhs.segments);
+      if (seen.has(sig)) return false;
+      seen.add(sig);
+      const rhs = pair.slice(lhs.nextPos + 1).trim();
+      if (!isValidTomlSingleLineValue(rhs)) return false;
+    }
+    return true;
+  }
+
+  return false;
+}
+
+function splitTopLevelTomlList(inner, { allowTrailingComma = true } = {}) {
   const parts = [];
   let start = 0;
   let depth = 0;
@@ -451,13 +512,19 @@ function splitTopLevelTomlList(inner) {
       if (depth === 0) return null;
       depth--;
     } else if (ch === ',' && depth === 0) {
-      parts.push(inner.slice(start, i).trim());
+      const chunk = inner.slice(start, i).trim();
+      if (!chunk) return null; // Reject leading or consecutive commas like [, "a"] or ["a",, "b"]
+      parts.push(chunk);
       start = i + 1;
     }
   }
   if (inSingle || inDouble || depth !== 0) return null;
   const tail = inner.slice(start).trim();
-  if (tail) parts.push(tail);
+  if (tail) {
+    parts.push(tail);
+  } else if (parts.length > 0 && !allowTrailingComma) {
+    return null;
+  }
   return parts;
 }
 

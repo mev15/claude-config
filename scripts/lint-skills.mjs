@@ -51,6 +51,8 @@ const FORBIDDEN_TOML_ROOT_SECTIONS = new Set([
   'plugins',
 ]);
 
+const SAFE_BASE_TOML_SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
+
 function isForbiddenTomlSection(segments) {
   if (!segments || segments.length === 0) return false;
   const first = segments[0].toLowerCase();
@@ -206,6 +208,8 @@ export function lintConfigBaseFile(content, relPath) {
         currentSection = header.segments;
         if (isForbiddenTomlSection(header.segments)) {
           errors.push(`${relPath}:${i + 1}: forbidden machine-specific/credential TOML section in public base config`);
+        } else if (header.segments.some((seg) => !SAFE_BASE_TOML_SEGMENT_RE.test(seg))) {
+          errors.push(`${relPath}:${i + 1}: unsupported quoted or dotted TOML section segment in public base config`);
         }
         if (header.segments.some((seg) => HARDCODED_HOME_PATH_RE.test(seg))) {
           errors.push(`${relPath}:${i + 1}: hardcoded home path in public base config`);
@@ -249,7 +253,11 @@ export function lintConfigBaseFile(content, relPath) {
           errors.push(`${relPath}:${i + 1}: potential secret/credential value in public base config`);
         }
         ml = advanceTomlMultilineState(assign.rawAfterEq, ml);
+        if (ml.quote !== null || ml.bracketDepth !== 0 || ml.braceDepth !== 0) {
+          errors.push(`${relPath}:${i + 1}: multiline or unterminated TOML value is not allowed in public base config`);
+        }
       } else {
+        errors.push(`${relPath}:${i + 1}: invalid TOML syntax in public base config`);
         if (HARDCODED_HOME_PATH_RE.test(line)) {
           errors.push(`${relPath}:${i + 1}: hardcoded home path in public base config`);
         }
