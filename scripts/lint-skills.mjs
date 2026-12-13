@@ -13,7 +13,9 @@ import { fileURLToPath } from 'node:url';
 import {
   HARDCODED_HOME_PATH_RE,
   advanceTomlMultilineState,
-  extractTomlInlineTableKeys,
+  containsSensitiveArgPair,
+  containsSensitiveValue,
+  inspectTomlComplexValue,
   isSensitiveKeyName,
   parseTomlAssignmentLine,
   parseTomlHeaderLine,
@@ -145,6 +147,9 @@ export function lintConfigBaseFile(content, relPath) {
     }
     const walk = (node, keyPath) => {
       if (Array.isArray(node)) {
+        if (containsSensitiveArgPair(node)) {
+          errors.push(`${relPath}: potential secret CLI argument in '${keyPath}'`);
+        }
         node.forEach((item, idx) => walk(item, `${keyPath}[${idx}]`));
         return;
       }
@@ -161,8 +166,13 @@ export function lintConfigBaseFile(content, relPath) {
         }
         return;
       }
-      if (typeof node === 'string' && HARDCODED_HOME_PATH_RE.test(node)) {
-        errors.push(`${relPath}: hardcoded home path in '${keyPath}'`);
+      if (typeof node === 'string') {
+        if (HARDCODED_HOME_PATH_RE.test(node)) {
+          errors.push(`${relPath}: hardcoded home path in '${keyPath}'`);
+        }
+        if (containsSensitiveValue(node)) {
+          errors.push(`${relPath}: potential secret/credential value in '${keyPath}'`);
+        }
       }
     };
     walk(parsed, '');
@@ -172,12 +182,17 @@ export function lintConfigBaseFile(content, relPath) {
   if (relPath.endsWith('.toml')) {
     const lines = content.split(/\r?\n/);
     let ml = { quote: null, bracketDepth: 0, braceDepth: 0 };
+    let currentSection = [];
+
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       const inMultiline = ml.quote !== null || ml.bracketDepth > 0 || ml.braceDepth > 0;
       if (inMultiline) {
         if (HARDCODED_HOME_PATH_RE.test(line)) {
           errors.push(`${relPath}:${i + 1}: hardcoded home path in public base config`);
+        }
+        if (containsSensitiveValue(line)) {
+          errors.push(`${relPath}:${i + 1}: potential secret/credential value in public base config`);
         }
         ml = advanceTomlMultilineState(line, ml);
         continue;
@@ -188,6 +203,7 @@ export function lintConfigBaseFile(content, relPath) {
 
       const header = parseTomlHeaderLine(line);
       if (header) {
+        currentSection = header.segments;
         if (isForbiddenTomlSection(header.segments)) {
           errors.push(`${relPath}:${i + 1}: forbidden machine-specific/credential TOML section in public base config`);
         }
@@ -199,24 +215,47 @@ export function lintConfigBaseFile(content, relPath) {
 
       const assign = parseTomlAssignmentLine(line);
       if (assign) {
+        const fullPath = [...currentSection, ...assign.segments];
+        const complex = inspectTomlComplexValue(assign.value, fullPath);
+
+        const sectionAlreadyForbidden = isForbiddenTomlSection(currentSection);
         if (
-          assign.segments.some((seg) => isSensitiveKeyName(seg))
-          || extractTomlInlineTableKeys(assign.value).some((k) => isSensitiveKeyName(k))
+          (!sectionAlreadyForbidden && isForbiddenTomlSection(fullPath))
+          || complex.keyPaths.some((kp) => !sectionAlreadyForbidden && isForbiddenTomlSection(kp))
+        ) {
+          errors.push(`${relPath}:${i + 1}: forbidden machine-specific/credential TOML section in public base config`);
+        }
+        if (
+          fullPath.some((seg) => isSensitiveKeyName(seg))
+          || complex.keyPaths.some((kp) => kp.some((seg) => isSensitiveKeyName(seg)))
         ) {
           errors.push(`${relPath}:${i + 1}: forbidden credential key in public base config`);
         }
-        if (assign.segments.length === 1 && assign.segments[0] === 'model') {
+        if (fullPath.length === 1 && fullPath[0] === 'model') {
           errors.push(`${relPath}:${i + 1}: forbidden machine-specific key 'model' in public base config`);
         }
         if (
-          assign.segments.some((seg) => HARDCODED_HOME_PATH_RE.test(seg))
+          fullPath.some((seg) => HARDCODED_HOME_PATH_RE.test(seg))
           || HARDCODED_HOME_PATH_RE.test(assign.value)
+          || complex.stringValues.some((s) => HARDCODED_HOME_PATH_RE.test(s))
         ) {
           errors.push(`${relPath}:${i + 1}: hardcoded home path in public base config`);
         }
+        if (
+          containsSensitiveValue(assign.value)
+          || complex.stringValues.some((s) => containsSensitiveValue(s))
+          || containsSensitiveArgPair(complex.stringValues)
+        ) {
+          errors.push(`${relPath}:${i + 1}: potential secret/credential value in public base config`);
+        }
         ml = advanceTomlMultilineState(assign.rawAfterEq, ml);
-      } else if (HARDCODED_HOME_PATH_RE.test(line)) {
-        errors.push(`${relPath}:${i + 1}: hardcoded home path in public base config`);
+      } else {
+        if (HARDCODED_HOME_PATH_RE.test(line)) {
+          errors.push(`${relPath}:${i + 1}: hardcoded home path in public base config`);
+        }
+        if (containsSensitiveValue(line)) {
+          errors.push(`${relPath}:${i + 1}: potential secret/credential value in public base config`);
+        }
       }
     }
   }

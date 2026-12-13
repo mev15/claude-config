@@ -22,8 +22,10 @@ import { fileURLToPath } from 'node:url';
 import {
   advanceTomlMultilineState,
   isSensitiveKeyName,
+  parseSimpleTomlValue,
   parseTomlAssignmentLine,
   parseTomlHeaderLine,
+  redactDisplayArray,
   safeJsonErrorSummary,
   sanitizeDisplayString,
 } from './privacy.mjs';
@@ -39,13 +41,8 @@ function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
 
-function containsSensitiveKeys(node) {
-  if (Array.isArray(node)) return node.some((item) => containsSensitiveKeys(item));
-  if (!isPlainObject(node)) return false;
-  for (const [k, v] of Object.entries(node)) {
-    if (isSensitiveKeyName(k) || containsSensitiveKeys(v)) return true;
-  }
-  return false;
+function isStringArray(v) {
+  return Array.isArray(v) && v.every((item) => typeof item === 'string');
 }
 
 /**
@@ -93,7 +90,7 @@ export function mergeJson(target, patch) {
  * displaying previews or diffs.
  */
 export function redactJson(value) {
-  if (Array.isArray(value)) return value.map(redactJson);
+  if (Array.isArray(value)) return redactDisplayArray(value, redactJson);
   if (isPlainObject(value)) {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
@@ -118,21 +115,25 @@ export function formatTomlValue(value) {
   throw new Error(`Unsupported TOML value type: ${typeof value}`);
 }
 
-function formatTomlForDisplay(key, rawValue) {
-  if (isSensitiveKeyName(key)) return '<redacted>';
+function formatTomlForDisplay(sectionSegments, key, rawValue) {
+  if (sectionSegments.some((seg) => isSensitiveKeyName(seg)) || isSensitiveKeyName(key)) {
+    return '<redacted>';
+  }
   const trimmed = String(rawValue || '').trim();
   if (trimmed.startsWith('{')) return '<redacted-inline-table>';
-  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    try {
-      const parsed = JSON.parse(trimmed);
-      const safe = sanitizeDisplayString(parsed);
-      return safe === parsed ? trimmed : JSON.stringify(safe);
-    } catch {
-      return '<redacted>';
-    }
+  const parsed = parseSimpleTomlValue(trimmed);
+  if (!parsed.ok) return '<redacted>';
+  if (typeof parsed.value === 'string') {
+    const safe = sanitizeDisplayString(parsed.value);
+    return safe === parsed.value ? trimmed : JSON.stringify(safe);
   }
-  const safe = sanitizeDisplayString(trimmed);
-  return safe === trimmed ? trimmed : '<redacted>';
+  if (Array.isArray(parsed.value)) {
+    const safeArr = redactDisplayArray(parsed.value, (el) => (
+      typeof el === 'string' ? sanitizeDisplayString(el) : el
+    ));
+    return formatTomlValue(safeArr);
+  }
+  return trimmed;
 }
 
 function sectionKey(segments) {
@@ -154,6 +155,7 @@ function segmentsStartWith(longer, prefix) {
 export function parseBaseToml(text) {
   const sections = new Map();
   let current = '';
+  let totalKeys = 0;
   const ensure = (sec) => {
     if (!sections.has(sec)) sections.set(sec, new Map());
     return sections.get(sec);
@@ -188,10 +190,22 @@ export function parseBaseToml(text) {
       throw new Error(`Multiline or empty TOML value not supported at line ${i + 1}`);
     }
     const ml = advanceTomlMultilineState(assign.rawAfterEq, { quote: null, bracketDepth: 0, braceDepth: 0 });
-    if (ml.quote !== null || ml.bracketDepth > 0 || ml.braceDepth > 0) {
-      throw new Error(`Multiline TOML value not supported in base TOML at line ${i + 1}`);
+    if (ml.quote !== null || ml.bracketDepth !== 0 || ml.braceDepth !== 0) {
+      throw new Error(`Multiline or malformed TOML value not supported in base TOML at line ${i + 1}`);
     }
-    ensure(current).set(assign.segments[0], rawVal);
+    if (!parseSimpleTomlValue(rawVal).ok) {
+      throw new Error(`Invalid TOML value literal in base TOML at line ${i + 1}`);
+    }
+    const secMap = ensure(current);
+    const key = assign.segments[0];
+    if (secMap.has(key)) {
+      throw new Error(`Duplicate key '${current ? `[${current}].${key}` : key}' in base TOML at line ${i + 1}`);
+    }
+    secMap.set(key, rawVal);
+    totalKeys++;
+  }
+  if (totalKeys === 0) {
+    throw new Error('Base TOML config is empty');
   }
   return sections;
 }
@@ -239,7 +253,7 @@ function combineTomlSections(baseSections, overlaySections) {
   return combined;
 }
 
-function splitTomlBlocks(existingText) {
+function splitTomlBlocks(existingText, { strict = true } = {}) {
   if (!existingText) {
     return [{ section: '', segments: [], isArrayTable: false, headerLine: null, entries: [] }];
   }
@@ -257,6 +271,15 @@ function splitTomlBlocks(existingText) {
     if (inMultiline) {
       blocks[blocks.length - 1].entries.push({ line, continuation: true, assign: null, multilineStart: false });
       ml = advanceTomlMultilineState(line, ml);
+      if (strict && (ml.quote === '"' || ml.quote === "'" || ml.bracketDepth < 0 || ml.braceDepth < 0)) {
+        throw new Error(`Invalid TOML syntax at line ${i + 1}`);
+      }
+      continue;
+    }
+
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) {
+      blocks[blocks.length - 1].entries.push({ line, continuation: false, assign: null, multilineStart: false });
       continue;
     }
 
@@ -274,29 +297,72 @@ function splitTomlBlocks(existingText) {
 
     const assign = parseTomlAssignmentLine(line);
     if (assign) {
+      if (strict && !assign.value) {
+        throw new Error(`Invalid TOML syntax at line ${i + 1}: missing value`);
+      }
       const nextMl = advanceTomlMultilineState(assign.rawAfterEq, ml);
+      if (strict && (nextMl.quote === '"' || nextMl.quote === "'" || nextMl.bracketDepth < 0 || nextMl.braceDepth < 0)) {
+        throw new Error(`Invalid TOML syntax at line ${i + 1}`);
+      }
       const multilineStart = nextMl.quote !== null || nextMl.bracketDepth > 0 || nextMl.braceDepth > 0;
       blocks[blocks.length - 1].entries.push({ line, continuation: false, assign, multilineStart });
       ml = nextMl;
       continue;
     }
 
+    if (strict) {
+      throw new Error(`Invalid TOML syntax at line ${i + 1}`);
+    }
     blocks[blocks.length - 1].entries.push({ line, continuation: false, assign: null, multilineStart: false });
+  }
+
+  if (strict && (ml.quote !== null || ml.bracketDepth !== 0 || ml.braceDepth !== 0)) {
+    throw new Error('Invalid TOML syntax: unterminated multiline value or delimiter');
   }
 
   return blocks;
 }
 
 function assertNoTomlScopeConflicts(blocks, patchSections) {
+  // 0. Check internal conflicts within combined base + overlay patchSections
+  //    (e.g. scalar `approval_policy` vs section `[approval_policy.granular]`).
+  const patchTablePaths = [];
+  const patchKeyPaths = [];
+  for (const [secName, kv] of patchSections.entries()) {
+    if (kv.size === 0) continue;
+    const secSegments = secName ? secName.split('.') : [];
+    if (secSegments.length > 0) patchTablePaths.push(secSegments);
+    for (const key of kv.keys()) {
+      patchKeyPaths.push([...secSegments, key]);
+    }
+  }
+  for (const kp of patchKeyPaths) {
+    for (const tp of patchTablePaths) {
+      if (segmentsStartWith(tp, kp)) {
+        throw new Error(
+          `TOML conflict: target scalar key '${kp.join('.')}' conflicts with target section '[${tp.join('.')}]'`,
+        );
+      }
+    }
+  }
+
   for (const [secName, kv] of patchSections.entries()) {
     if (kv.size === 0) continue;
     const secSegments = secName ? secName.split('.') : [];
 
-    // 1. If targeting a named section [a.b], reject dotted keys or inline tables
-    //    that already define `a.b` or a descendant inside a parent table.
+    // 1. If targeting a named section [a.b]:
+    //    - reject any existing array-of-tables [[a.b]] or overlapping array table
+    //    - reject dotted keys or inline tables in a parent table that define `a.b`
     if (secSegments.length > 0) {
       for (const b of blocks) {
-        if (b.isArrayTable) continue;
+        if (b.isArrayTable && b.segments.length > 0) {
+          if (segmentsStartWith(b.segments, secSegments) || segmentsStartWith(secSegments, b.segments)) {
+            throw new Error(
+              `TOML conflict: existing array-of-tables '[[${b.segments.join('.')}]]' conflicts with section '[${secName}]'`,
+            );
+          }
+          continue;
+        }
         if (!segmentsStartWith(secSegments, b.segments) || b.segments.length >= secSegments.length) continue;
         const relSec = secSegments.slice(b.segments.length);
         for (const ent of b.entries) {
@@ -312,15 +378,15 @@ function assertNoTomlScopeConflicts(blocks, patchSections) {
     }
 
     // 2. For each key we want to write at [...secSegments, key], reject:
-    //    - an existing table [ ...secSegments, key ] or subtable [ ...secSegments, key, ... ]
-    //      (e.g. `[approval_policy.granular]` vs scalar `approval_policy = "on-request"`)
+    //    - an existing table or array-of-tables at or under fullPath
     //    - an existing dotted key `key.sub = ...` in the same table
     for (const key of kv.keys()) {
       const fullPath = [...secSegments, key];
       for (const b of blocks) {
         if (b.segments.length > 0 && segmentsStartWith(b.segments, fullPath)) {
+          const kind = b.isArrayTable ? `[[${b.segments.join('.')}]]` : `[${b.segments.join('.')}]`;
           throw new Error(
-            `TOML conflict: existing table '[${b.segments.join('.')}]' conflicts with scalar key '${fullPath.join('.')}'`,
+            `TOML conflict: existing table '${kind}' conflicts with scalar key '${fullPath.join('.')}'`,
           );
         }
         if (!b.isArrayTable && segmentsEqual(b.segments, secSegments)) {
@@ -390,7 +456,7 @@ export function mergeCodexToml(existingText, baseText, overlaySections = new Map
       );
 
       const scopeLabel = section ? `[${section}].${key}` : key;
-      const safeDesired = formatTomlForDisplay(key, desiredVal);
+      const safeDesired = formatTomlForDisplay(secSegments, key, desiredVal);
 
       if (idx >= 0) {
         const ent = block.entries[idx];
@@ -411,7 +477,7 @@ export function mergeCodexToml(existingText, baseText, overlaySections = new Map
         }
 
         if (ent.assign.value !== desiredVal) {
-          const safeCurrent = formatTomlForDisplay(key, ent.assign.value);
+          const safeCurrent = formatTomlForDisplay(secSegments, key, ent.assign.value);
           ent.line = `${ent.assign.indent}${ent.assign.rawKey} = ${desiredVal}${ent.assign.trailing}`;
           ent.assign = { ...ent.assign, value: desiredVal };
           changes.push(`~ ${scopeLabel}: ${safeCurrent} -> ${safeDesired}`);
@@ -552,9 +618,22 @@ function readRequiredBaseToml(filePath) {
   return fs.readFileSync(filePath, 'utf8');
 }
 
+function assertPlainObjectProp(parent, prop, fullPath) {
+  if (parent[prop] !== undefined && !isPlainObject(parent[prop])) {
+    throw new Error(`Invalid local overlay: '${fullPath}' must be a JSON object`);
+  }
+}
+
+function assertStringArrayProp(parent, prop, fullPath) {
+  if (parent[prop] !== undefined && !isStringArray(parent[prop])) {
+    throw new Error(`Invalid local overlay: '${fullPath}' must be an array of strings`);
+  }
+}
+
 /**
  * Validate the `--local` overlay JSON structure up front so a mistyped section
- * (e.g. `"claude": []`) can never corrupt or replace a target config object.
+ * or nested node (e.g. `"claude": []`, `"claude": { "env": [] }`, or
+ * `"permissions": null`) can never corrupt or clear target config objects.
  */
 export function validateLocalOverlay(overlay) {
   if (!isPlainObject(overlay)) {
@@ -565,34 +644,60 @@ export function validateLocalOverlay(overlay) {
       throw new Error(`Unknown key '${key}' in local overlay; allowed: ${[...ALLOWED_LOCAL_TOP_KEYS].join(', ')}`);
     }
   }
-  if (overlay.claude !== undefined && !isPlainObject(overlay.claude)) {
-    throw new Error("Invalid local overlay: 'claude' must be a JSON object");
+  if (overlay.claude !== undefined) {
+    assertPlainObjectProp(overlay, 'claude', 'claude');
+    for (const k of ['env', 'permissions', 'hooks', 'enabledPlugins', 'modelSettings', 'statusLine', 'extraKnownMarketplaces']) {
+      assertPlainObjectProp(overlay.claude, k, `claude.${k}`);
+    }
+    if (overlay.claude.permissions) {
+      for (const p of ['allow', 'deny', 'ask']) {
+        assertStringArrayProp(overlay.claude.permissions, p, `claude.permissions.${p}`);
+      }
+    }
   }
   if (overlay.codex !== undefined) {
     // Also validates nested section shapes & values early
     codexOverlayToSections(overlay.codex);
   }
   if (overlay.agy !== undefined) {
-    if (!isPlainObject(overlay.agy)) {
-      throw new Error("Invalid local overlay: 'agy' must be a JSON object");
-    }
+    assertPlainObjectProp(overlay, 'agy', 'agy');
     for (const k of Object.keys(overlay.agy)) {
       if (!ALLOWED_LOCAL_AGY_KEYS.has(k)) {
         throw new Error(`Unknown key 'agy.${k}' in local overlay; allowed: settings, config`);
       }
-      if (overlay.agy[k] !== undefined && !isPlainObject(overlay.agy[k])) {
-        throw new Error(`Invalid local overlay: 'agy.${k}' must be a JSON object`);
+      assertPlainObjectProp(overlay.agy, k, `agy.${k}`);
+    }
+    if (overlay.agy.settings) {
+      for (const k of ['permissions', 'statusLine']) {
+        assertPlainObjectProp(overlay.agy.settings, k, `agy.settings.${k}`);
       }
+      if (overlay.agy.settings.permissions) {
+        for (const p of ['allow', 'deny']) {
+          assertStringArrayProp(overlay.agy.settings.permissions, p, `agy.settings.permissions.${p}`);
+        }
+      }
+      for (const k of ['trustedWorkspaces', 'usageIndicators']) {
+        assertStringArrayProp(overlay.agy.settings, k, `agy.settings.${k}`);
+      }
+    }
+    if (overlay.agy.config) {
+      assertPlainObjectProp(overlay.agy.config, 'plugins', 'agy.config.plugins');
     }
   }
   if (overlay.openviking !== undefined) {
-    if (!isPlainObject(overlay.openviking)) {
-      throw new Error("Invalid local overlay: 'openviking' must be a JSON object");
-    }
+    assertPlainObjectProp(overlay, 'openviking', 'openviking');
     if (isPlainObject(overlay.openviking.plugin)) {
       throw new Error(
         "Invalid local overlay: 'openviking' maps directly to the 'plugin' section; do not wrap it in an extra 'plugin' key",
       );
+    }
+    for (const h of ['claude_code', 'claude-code', 'codex', 'antigravity']) {
+      assertPlainObjectProp(overlay.openviking, h, `openviking.${h}`);
+    }
+    for (const k of ['recallQueryFilters', 'captureFilters', 'recallExcludeUris', 'nativeAgents']) {
+      if (overlay.openviking[k] !== undefined && !Array.isArray(overlay.openviking[k])) {
+        throw new Error(`Invalid local overlay: 'openviking.${k}' must be an array`);
+      }
     }
   }
 }
@@ -670,7 +775,6 @@ function writeFileAtomic(filePath, content, { mode, backup = false } = {}) {
     fs.chmodSync(tmpPath, resolvedMode);
     fs.renameSync(tmpPath, filePath);
     tmpPath = null;
-    fs.chmodSync(filePath, resolvedMode);
   } catch (err) {
     if (fd !== null) {
       try { fs.closeSync(fd); } catch {}
@@ -721,9 +825,7 @@ function planJsonTarget({
     throw new Error(`Refusing to write non-object JSON root for target '${name}'`);
   }
 
-  const effectiveMode = requiredMode !== null
-    ? requiredMode
-    : (containsSensitiveKeys(merged) ? 0o600 : null);
+  const effectiveMode = requiredMode !== null ? requiredMode : 0o600;
 
   const changes = wrapKey
     ? summarizeJsonDiff(existing.data[wrapKey] || {}, merged[wrapKey], wrapKey)
@@ -731,7 +833,6 @@ function planJsonTarget({
 
   const modeNeedsTightening =
     existing.exists
-    && effectiveMode !== null
     && existing.mode !== null
     && (existing.mode & 0o077) !== 0
     && effectiveMode === 0o600;
@@ -754,7 +855,7 @@ function planJsonTarget({
     changed,
     action,
     content: `${JSON.stringify(merged, null, 2)}\n`,
-    mode: effectiveMode !== null ? effectiveMode : undefined,
+    mode: effectiveMode,
     backup,
   };
 }
@@ -808,7 +909,7 @@ function isClaudeOvPluginInstalled(home) {
 function isCodexOvPluginInstalled(home) {
   const codexCfg = path.join(home, '.codex', 'config.toml');
   if (!fs.existsSync(codexCfg)) return false;
-  const blocks = splitTomlBlocks(fs.readFileSync(codexCfg, 'utf8'));
+  const blocks = splitTomlBlocks(fs.readFileSync(codexCfg, 'utf8'), { strict: false });
   const pluginBlock = blocks.find(
     (b) => !b.isArrayTable && segmentsEqual(b.segments, ['plugins', 'openviking-memory@openviking']),
   );
@@ -910,10 +1011,30 @@ export function syncConfigs({
 
   const usingDefaultExec = execCmd === null;
   const runCmd = execCmd || ((cmd, args) => execFileSync(cmd, args, { stdio: 'inherit' }));
-  if (syncHooks && apply && usingDefaultExec && path.resolve(home) !== path.resolve(os.homedir())) {
-    throw new Error(
-      `Refusing to run --sync-hooks with a non-default --home (${home}); external CLIs modify the active user's HOME. Run --sync-hooks without --home.`,
-    );
+  if (syncHooks && apply && usingDefaultExec) {
+    if (path.resolve(home) !== path.resolve(os.homedir())) {
+      throw new Error(
+        `Refusing to run --sync-hooks with a non-default --home (${home}); external CLIs modify the active user's HOME. Run --sync-hooks without --home.`,
+      );
+    }
+    if (targets.includes('claude') && process.env.CLAUDE_CONFIG_DIR) {
+      const expected = path.resolve(home, '.claude');
+      const actual = path.resolve(process.env.CLAUDE_CONFIG_DIR);
+      if (actual !== expected) {
+        throw new Error(
+          `Refusing to run Claude --sync-hooks while CLAUDE_CONFIG_DIR (${actual}) differs from target config dir (${expected})`,
+        );
+      }
+    }
+    if (targets.includes('codex') && process.env.CODEX_HOME) {
+      const expected = path.resolve(home, '.codex');
+      const actual = path.resolve(process.env.CODEX_HOME);
+      if (actual !== expected) {
+        throw new Error(
+          `Refusing to run Codex --sync-hooks while CODEX_HOME (${actual}) differs from target config dir (${expected})`,
+        );
+      }
+    }
   }
 
   // ── Phase 1: Validate all inputs & build complete plan (zero disk writes) ──
@@ -938,6 +1059,7 @@ export function syncConfigs({
         baseData,
         localOverlay: localOverlay.claude,
         backup,
+        requiredMode: 0o600,
       }),
     );
   }

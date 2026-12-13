@@ -6,9 +6,9 @@
 
 仓库内置零依赖同步脚本 [scripts/sync-config.mjs](../scripts/sync-config.mjs)，将以下去密钥基线配置以**两阶段预检 + 无损深合并**方式同步到目标机器（保留各机已有的凭据、OAuth、MCP key、`trustedWorkspaces`、`[projects.*]`、`[hooks.state.*]` 与各宿主 `model` 配置；三端基线均不写入 `model`）：
 
-- Claude Code：[claude/settings.base.json](claude/settings.base.json) → `~/.claude/settings.json`（含基础偏好与插件开关；下方「按需合并的配置片段」中的 `permissions.deny` 递归删除保护、`preferredNotifChannel` 等可选规则保留为按需手动叠加）
+- Claude Code：[claude/settings.base.json](claude/settings.base.json) → `~/.claude/settings.json`（含基础偏好与插件开关，权限统一收紧为 `0600`；状态栏调用全局 `ccstatusline` 二进制，需先安装并在 `PATH` 可见；下方「按需合并的配置片段」中的 `permissions.deny` 递归删除保护、`preferredNotifChannel` 及 `npx -y ccstatusline@latest` 形式保留为按需手动叠加）
 - Codex：[codex/base.toml](codex/base.toml) → `~/.codex/config.toml`（注意：包含 `approvals_reviewer = "auto_review"` 与 `sandbox_workspace_write.network_access = true`，并强制收紧为 `0600`；若目标配置已使用 `[approval_policy.granular]` 等冲突表，同步器会拒绝写入并提示）
-- Antigravity (`agy`)：[agy/settings.base.json](agy/settings.base.json) & [agy/config.base.json](agy/config.base.json)（注意：包含 `toolPermission = "always-proceed"`，权限强制 `0600`，详见 [agy/](agy/)）
+- Antigravity (`agy`)：[agy/settings.base.json](agy/settings.base.json) & [agy/config.base.json](agy/config.base.json)（注意：包含 `toolPermission = "always-proceed"`，状态栏依赖全局 `jq` 与 `ccstatusline`，权限强制 `0600`，详见 [agy/](agy/)）
 - OpenViking：[openviking/plugin.base.json](openviking/plugin.base.json) → `~/.openviking/ovcli.conf` 的 `plugin` 段（仅在文件已存在且非空时合并，并始终收紧权限为 `0600`）
 
 ```bash
