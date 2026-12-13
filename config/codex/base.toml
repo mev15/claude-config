@@ -11,6 +11,3 @@ memories = false
 
 [sandbox_workspace_write]
 network_access = true
-
-[auto_review]
-policy = "允许工作区内读写、构建、测试与 git 只读操作；拒绝 git push/force、rm -rf、写 ~/.ssh 或凭证文件、向外部服务发送数据。"
