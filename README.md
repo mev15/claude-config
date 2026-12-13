@@ -27,6 +27,10 @@ Claude Code 配置库：集中维护 skills、config（settings）、MCP/plugin�
 ```bash
 git clone https://github.com/mev15/claude-config.git
 cd claude-config && ./install.sh   # 全部 skill 软链到 ~/.claude/skills/；双平台名单另软链到 ~/.codex/skills/
+
+# 多机配置同步（Claude / Codex / AGY / OpenViking，默认 dry-run 预览，加 --apply 合并写入）
+node scripts/sync-config.mjs --dry-run
+node scripts/sync-config.mjs --apply
 ```
 
 或只装单个 skill：

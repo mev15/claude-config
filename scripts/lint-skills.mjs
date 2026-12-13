@@ -17,9 +17,30 @@ const PRIVACY_RULES = [
   { label: 'GitHub classic PAT (ghp_)', re: /\bghp_[A-Za-z0-9]{20,}\b/ },
   { label: 'GitHub fine-grained PAT (github_pat_)', re: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/ },
   { label: 'Anthropic API key (sk-ant-)', re: /\bsk-ant-[A-Za-z0-9_-]{10,}\b/ },
+  { label: 'Secret API key (sk-...)', re: /\bsk-(?!ant-)[A-Za-z0-9_-]{20,}\b/ },
+  { label: 'Bearer token literal', re: /\bBearer\s+(?!<)[A-Za-z0-9._-]{20,}\b/ },
+  { label: 'Three-segment API key / JWT literal', re: /\b(?:api_key|apiKey|token)["']?\s*[:=]\s*["'][A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{16,}["']/ },
   { label: 'AWS Access Key (AKIA)', re: /\bAKIA[0-9A-Z]{16}\b/ },
   { label: 'Hardcoded private workspace path', re: new RegExp('/root/' + 'project/') },
 ];
+
+const FORBIDDEN_CONFIG_JSON_KEYS = new Set([
+  'api_key',
+  'apikey',
+  'authorization',
+  'access_token',
+  'refresh_token',
+  'secret',
+  'password',
+  'bearer',
+  'trustedworkspaces',
+  'hooks',
+  'modelsettings',
+  'url',
+]);
+
+const FORBIDDEN_CONFIG_TOML_SECTIONS = /^\s*\[\s*(?:projects|hooks\.state|mcp_servers|tui|marketplaces|plugins)(?:\.|\]|\s)/;
+const HARDCODED_HOME_PATH_RE = /(?:^|[\s"'=:,])(?:\/root\/|\/home\/[A-Za-z0-9._-]+\/|\/Users\/[A-Za-z0-9._-]+\/)/;
 
 const STALE_README_PATTERNS = [
   /已退役/,
@@ -96,6 +117,58 @@ export function lintPrivacyContent(content, relPath) {
   return errors;
 }
 
+export function lintConfigBaseFile(content, relPath) {
+  const errors = [];
+  if (relPath.endsWith('.json')) {
+    let parsed;
+    try {
+      parsed = JSON.parse(content);
+    } catch (err) {
+      return [`${relPath}: invalid JSON (${err.message})`];
+    }
+    const walk = (node, keyPath) => {
+      if (Array.isArray(node)) {
+        node.forEach((item, idx) => walk(item, `${keyPath}[${idx}]`));
+        return;
+      }
+      if (node && typeof node === 'object') {
+        for (const [k, v] of Object.entries(node)) {
+          const nextPath = keyPath ? `${keyPath}.${k}` : k;
+          if (FORBIDDEN_CONFIG_JSON_KEYS.has(k.toLowerCase())) {
+            errors.push(`${relPath}: forbidden secret/machine-specific key '${nextPath}' in public base config`);
+          }
+          walk(v, nextPath);
+        }
+        return;
+      }
+      if (typeof node === 'string' && HARDCODED_HOME_PATH_RE.test(node)) {
+        errors.push(`${relPath}: hardcoded home path in '${keyPath}'`);
+      }
+    };
+    walk(parsed, '');
+    return errors;
+  }
+
+  if (relPath.endsWith('.toml')) {
+    const lines = content.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      if (FORBIDDEN_CONFIG_TOML_SECTIONS.test(line)) {
+        errors.push(`${relPath}:${i + 1}: forbidden machine-specific/credential TOML section in public base config`);
+      }
+      if (/^\s*(?:api_key|apiKey|token|secret|password|Authorization)\s*=/i.test(line)) {
+        errors.push(`${relPath}:${i + 1}: forbidden credential key in public base config`);
+      }
+      if (HARDCODED_HOME_PATH_RE.test(line)) {
+        errors.push(`${relPath}:${i + 1}: hardcoded home path in public base config`);
+      }
+    }
+  }
+  return errors;
+}
+
 export function lintReadmePresentState(content, relPath) {
   const errors = [];
   const lines = content.split(/\r?\n/);
@@ -149,6 +222,10 @@ export function lintRepo(repoRoot) {
 
     if (path.basename(rel) === 'README.md') {
       errors.push(...lintReadmePresentState(content, rel));
+    }
+
+    if (/^config\/.+\.(?:json|toml)$/.test(rel)) {
+      errors.push(...lintConfigBaseFile(content, rel));
     }
   }
   return errors;

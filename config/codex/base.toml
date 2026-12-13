@@ -1,0 +1,16 @@
+model_reasoning_effort = "xhigh"
+approval_policy = "on-request"
+approvals_reviewer = "auto_review"
+sandbox_mode = "workspace-write"
+service_tier = "fast"
+
+[features]
+hooks = true
+plugin_hooks = true
+memories = false
+
+[sandbox_workspace_write]
+network_access = true
+
+[auto_review]
+policy = "允许工作区内读写、构建、测试与 git 只读操作；拒绝 git push/force、rm -rf、写 ~/.ssh 或凭证文件、向外部服务发送数据。"

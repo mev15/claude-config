@@ -2,6 +2,29 @@
 
 > 主动配置项与系统默认值的对照，便于按需合并采用。默认值以官方 settings JSON Schema（`json.schemastore.org/claude-code-settings.json`）为准，核对日期 2026-07-23。
 
+## 一键多机同步（Claude / Codex / AGY / OpenViking）
+
+仓库内置零依赖同步脚本 [scripts/sync-config.mjs](../scripts/sync-config.mjs)，将以下去密钥基线配置以**无损深合并**方式同步到目标机器（保留各机已有的凭据、OAuth、MCP key、`trustedWorkspaces`、`[projects.*]`、`[hooks.state.*]` 与私有模型配置）：
+
+- Claude Code：[claude/settings.base.json](claude/settings.base.json) → `~/.claude/settings.json`
+- Codex：[codex/base.toml](codex/base.toml) → `~/.codex/config.toml`
+- Antigravity (`agy`)：[agy/settings.base.json](agy/settings.base.json) & [agy/config.base.json](agy/config.base.json)（详见 [agy/](agy/)）
+- OpenViking：[openviking/plugin.base.json](openviking/plugin.base.json) → `~/.openviking/ovcli.conf` 的 `plugin` 段（仅在文件已存在时合并并强制 `0600`）
+
+```bash
+# 默认 dry-run，预览差异（不修改任何文件，敏感键自动脱敏）
+node scripts/sync-config.mjs
+
+# 实际合并写入（可选 --backup 生成 .bak，--only 过滤宿主）
+node scripts/sync-config.mjs --apply
+
+# 可选：叠加不入库的本机私有配置（如私有 model、工作区路径放行）
+node scripts/sync-config.mjs --apply --local ~/.config/agent-sync/local.json
+
+# 可选：按已安装宿主同步 herdr integration 与 OpenViking 插件更新
+node scripts/sync-config.mjs --apply --sync-hooks
+```
+
 ## 可直接合并的配置片段（权威内容）
 
 将以下键**合并**进 `~/.claude/settings.json`（注意是合并不是覆盖——`permissions` 下已有的 `allow` 等键保持不动）：
@@ -62,6 +85,10 @@
 ## Codex
 
 同机另一 harness（OpenAI Codex CLI）的审批与沙箱配置见 [codex/](codex/)——`approvals_reviewer` 把审批人交给模型，对应 Claude Code 的 `permissions.defaultMode: "auto"`。
+
+## Antigravity CLI (`agy`)
+
+同机 Antigravity CLI 的主题、状态栏、工具权限与插件开关见 [agy/](agy/)。
 
 ## OpenViking
 
