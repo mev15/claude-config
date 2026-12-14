@@ -1,0 +1,1511 @@
+#!/usr/bin/env -S node --experimental-strip-types --no-warnings
+/**
+ * Multi-agent headless review runner for the `multi-review-loop` skill.
+ *
+ * Zero external dependencies (Node 22+ native TypeScript type stripping).
+ * Supports 4 heterogeneous CLI agents: claude, codex, agy, opencode.
+ *
+ * Subcommands:
+ *   detect   Inspect default model/effort of all 4 agents and select reviewers.
+ *   prepare  Export git diff (scope=both|test|code) and collect case docs.
+ *   review   Run blind review (or Round 2+ re-review) concurrently across reviewers.
+ *   verify   Run one batched de-biased cross-check round for missed findings.
+ */
+
+import crypto from 'node:crypto';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+export type AgentKind = 'claude' | 'codex' | 'agy' | 'opencode';
+export type ReviewScope = 'both' | 'test' | 'code';
+export type ReviewerStatus = 'ok' | 'rate_limited' | 'timeout' | 'error';
+
+export const ALL_AGENTS: readonly AgentKind[] = ['claude', 'codex', 'agy', 'opencode'] as const;
+
+export interface AgentConfigInfo {
+  agent: AgentKind;
+  configuredModel: string | null;
+  effort: string | null;
+  source: string;
+  available?: boolean;
+}
+
+export interface InvocationSpec {
+  agent: AgentKind;
+  command: string;
+  args: string[];
+  outputFile?: string;
+}
+
+export interface ParsedAgentResult {
+  status: ReviewerStatus;
+  text: string;
+  runtimeModel: string | null;
+  runtimeEffort: string | null;
+  sessionId: string | null;
+  error: string | null;
+  usage: Record<string, unknown> | null;
+}
+
+export interface ReviewerRunRecord {
+  agent: AgentKind;
+  status: ReviewerStatus;
+  configuredModel: string | null;
+  runtimeModel: string | null;
+  model: string;
+  effort: string;
+  durationMs: number;
+  exitCode: number | null;
+  timedOut: boolean;
+  sessionId: string | null;
+  outputPath: string;
+  rawStdoutPath: string;
+  rawStderrPath: string;
+  error: string | null;
+  usage: Record<string, unknown> | null;
+}
+
+export interface RunManifest {
+  phase: 'review' | 'verify';
+  round: number;
+  host: AgentKind | null;
+  requestedReviewers: AgentKind[];
+  minRequiredSuccess: number;
+  succeededCount: number;
+  failedCount: number;
+  partial: boolean;
+  sufficient: boolean;
+  workspaceMutated: boolean;
+  mutatedFiles: string[];
+  startedAt: string;
+  finishedAt: string;
+  hostConfig: AgentConfigInfo | null;
+  results: ReviewerRunRecord[];
+}
+
+export interface GitWorkspaceSnapshot {
+  isGitRepo: boolean;
+  entries: Map<string, string>;
+}
+
+const DEFAULT_TIMEOUT_SEC = 600;
+const KILL_GRACE_MS = 5000;
+
+export function isAgentKind(value: string): value is AgentKind {
+  return (ALL_AGENTS as readonly string[]).includes(value);
+}
+
+export function isReviewScope(value: string): value is ReviewScope {
+  return value === 'both' || value === 'test' || value === 'code';
+}
+
+export function parseAgentList(raw: string): AgentKind[] {
+  const parts = raw
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    throw new Error('Reviewer list cannot be empty');
+  }
+  const unique: AgentKind[] = [];
+  for (const part of parts) {
+    if (!isAgentKind(part)) {
+      throw new Error(`Unsupported agent "${part}". Expected one of: ${ALL_AGENTS.join(', ')}`);
+    }
+    if (!unique.includes(part)) {
+      unique.push(part);
+    }
+  }
+  return unique;
+}
+
+export function selectReviewers(options: {
+  host?: AgentKind | null;
+  reviewers?: AgentKind[] | null;
+  allowSelf?: boolean;
+}): { reviewers: AgentKind[]; minRequiredSuccess: number } {
+  const { host = null, reviewers = null, allowSelf = false } = options;
+
+  let selected: AgentKind[];
+  if (reviewers && reviewers.length > 0) {
+    if (host && !allowSelf && reviewers.includes(host)) {
+      throw new Error(
+        `Refusing self-review: host "${host}" is included in --reviewers (${reviewers.join(', ')}). Pass --allow-self only if explicitly intended.`,
+      );
+    }
+    selected = [...reviewers];
+  } else {
+    if (!host) {
+      throw new Error('Either --host <claude|codex|agy|opencode> or --reviewers <csv> must be provided');
+    }
+    selected = ALL_AGENTS.filter((a) => a !== host);
+  }
+
+  // Policy: multi-agent runs (>=2 reviewers) tolerate 1 failure as long as >=2 succeed.
+  // Explicit single-reviewer runs require 1 success.
+  const minRequiredSuccess = selected.length === 1 ? 1 : 2;
+  return { reviewers: selected, minRequiredSuccess };
+}
+
+function readJsonSafe(filePath: string): Record<string, unknown> | null {
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseTopLevelTomlStrings(tomlContent: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  let inTopLevel = true;
+
+  for (const rawLine of tomlContent.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('[')) {
+      inTopLevel = false;
+      continue;
+    }
+    if (!inTopLevel) continue;
+
+    const match = line.match(/^([A-Za-z0-9_-]+)\s*=\s*(.+)$/);
+    if (!match) continue;
+    const key = match[1];
+    let val = match[2].trim();
+
+    if (val.startsWith('"')) {
+      const m = val.match(/^"((?:[^"\\]|\\.)*)"/);
+      if (m) {
+        out[key] = m[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+      }
+    } else if (val.startsWith("'")) {
+      const m = val.match(/^'([^']*)'/);
+      if (m) {
+        out[key] = m[1];
+      }
+    } else {
+      val = val.replace(/\s+#.*$/, '').trim();
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+export function parseAgyModelAndEffort(rawModel: string | null): { model: string | null; effort: string | null } {
+  if (!rawModel) return { model: null, effort: null };
+  const trimmed = rawModel.trim();
+  const parenMatch = trimmed.match(/^(.+?)\s*\(([^()]+)\)\s*$/);
+  if (parenMatch) {
+    const base = parenMatch[1].trim();
+    const eff = parenMatch[2].trim().toLowerCase();
+    if (['none', 'low', 'medium', 'high', 'xhigh', 'max'].includes(eff)) {
+      return { model: base, effort: eff };
+    }
+  }
+  return { model: trimmed, effort: null };
+}
+
+export function resolveClaudeEffort(
+  settings: Record<string, unknown> | null,
+  env: NodeJS.ProcessEnv,
+  resolvedModel?: string | null,
+): string | null {
+  if (env.CLAUDE_EFFORT && env.CLAUDE_EFFORT.trim()) {
+    return env.CLAUDE_EFFORT.trim();
+  }
+  if (!settings) return null;
+
+  const modelSettings = settings.modelSettings;
+  if (resolvedModel && modelSettings && typeof modelSettings === 'object' && !Array.isArray(modelSettings)) {
+    const entry = (modelSettings as Record<string, unknown>)[resolvedModel];
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      const eff = (entry as Record<string, unknown>).effortLevel;
+      if (typeof eff === 'string' && eff.trim()) {
+        return eff.trim();
+      }
+    }
+  }
+
+  if (typeof settings.effortLevel === 'string' && settings.effortLevel.trim()) {
+    return settings.effortLevel.trim();
+  }
+  return null;
+}
+
+export function detectAgentConfig(
+  agent: AgentKind,
+  opts?: { homeDir?: string; env?: NodeJS.ProcessEnv },
+): AgentConfigInfo {
+  const homeDir = opts?.homeDir ?? os.homedir();
+  const env = opts?.env ?? process.env;
+
+  if (agent === 'codex') {
+    const codexHome = env.CODEX_HOME && env.CODEX_HOME.trim() ? env.CODEX_HOME.trim() : path.join(homeDir, '.codex');
+    const cfgPath = path.join(codexHome, 'config.toml');
+    try {
+      const raw = fs.readFileSync(cfgPath, 'utf8');
+      const kv = parseTopLevelTomlStrings(raw);
+      return {
+        agent,
+        configuredModel: kv.model ?? null,
+        effort: kv.model_reasoning_effort ?? null,
+        source: cfgPath,
+      };
+    } catch {
+      return { agent, configuredModel: null, effort: null, source: cfgPath };
+    }
+  }
+
+  if (agent === 'claude') {
+    const cfgPath = path.join(homeDir, '.claude', 'settings.json');
+    const settings = readJsonSafe(cfgPath);
+    const configuredModel =
+      (env.ANTHROPIC_MODEL && env.ANTHROPIC_MODEL.trim()) ||
+      (typeof settings?.model === 'string' ? settings.model : null);
+    const effort = resolveClaudeEffort(settings, env, configuredModel);
+    return {
+      agent,
+      configuredModel,
+      effort,
+      source: cfgPath,
+    };
+  }
+
+  if (agent === 'agy') {
+    const cfgPath = path.join(homeDir, '.gemini', 'antigravity-cli', 'settings.json');
+    const settings = readJsonSafe(cfgPath);
+    const rawModel = typeof settings?.model === 'string' ? settings.model : null;
+    const parsed = parseAgyModelAndEffort(rawModel);
+    const explicitEffort =
+      typeof settings?.effort === 'string' && settings.effort.trim() ? settings.effort.trim() : parsed.effort;
+    return {
+      agent,
+      configuredModel: parsed.model,
+      effort: explicitEffort,
+      source: cfgPath,
+    };
+  }
+
+  // opencode
+  const cfgPath = path.join(homeDir, '.config', 'opencode', 'opencode.json');
+  const cfg = readJsonSafe(cfgPath);
+  const configuredModel = typeof cfg?.model === 'string' ? cfg.model : null;
+  const effort = typeof cfg?.variant === 'string' ? cfg.variant : null;
+  return {
+    agent,
+    configuredModel,
+    effort,
+    source: cfgPath,
+  };
+}
+
+function isCommandAvailable(cmd: string): boolean {
+  try {
+    execFileSync('which', [cmd], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizePromptArg(prompt: string): string {
+  // Prevent any CLI parser from mistaking a prompt starting with `-` for a flag.
+  return prompt.startsWith('-') ? `\n${prompt}` : prompt;
+}
+
+export function buildInvocation(options: {
+  agent: AgentKind;
+  prompt: string;
+  reviewDir: string;
+  outputFile: string;
+  timeoutSec: number;
+}): InvocationSpec {
+  const { agent, reviewDir, outputFile, timeoutSec } = options;
+  const prompt = sanitizePromptArg(options.prompt);
+
+  if (agent === 'codex') {
+    return {
+      agent,
+      command: 'codex',
+      args: [
+        'exec',
+        '-s',
+        'read-only',
+        '--ephemeral',
+        '--skip-git-repo-check',
+        '--json',
+        '-o',
+        outputFile,
+        prompt,
+      ],
+      outputFile,
+    };
+  }
+
+  if (agent === 'claude') {
+    return {
+      agent,
+      command: 'claude',
+      args: [
+        '-p',
+        '--permission-mode',
+        'plan',
+        '--disallowedTools',
+        'Edit,Write,NotebookEdit',
+        '--no-session-persistence',
+        '--output-format',
+        'json',
+        '--add-dir',
+        reviewDir,
+        '--',
+        prompt,
+      ],
+    };
+  }
+
+  if (agent === 'agy') {
+    return {
+      agent,
+      command: 'agy',
+      args: [
+        '--sandbox',
+        '--disable-slash-commands',
+        '--output-format',
+        'json',
+        '--print-timeout',
+        `${timeoutSec}s`,
+        '--add-dir',
+        reviewDir,
+        '-p',
+        prompt,
+      ],
+    };
+  }
+
+  // opencode: `plan` primary agent denies `edit:*`.
+  return {
+    agent,
+    command: 'opencode',
+    args: ['run', '--agent', 'plan', '--archived', '--format', 'json', prompt],
+  };
+}
+
+const RATE_LIMIT_RE =
+  /\b429\b|rate[_\s-]?limit|too many requests|quota exceeded|usage limit|overloaded|capacity|resource_exhausted/i;
+
+export function classifyError(params: {
+  exitCode: number | null;
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+  parsedError?: string | null;
+}): ReviewerStatus {
+  if (params.timedOut) return 'timeout';
+  const combined = `${params.parsedError ?? ''}\n${params.stderr}\n${params.stdout}`;
+  if (RATE_LIMIT_RE.test(combined)) return 'rate_limited';
+  return 'error';
+}
+
+function summarizeError(parsedError: string | null, stderr: string, stdout: string, exitCode: number | null, timedOut: boolean): string {
+  if (timedOut) return 'Timed out waiting for reviewer CLI';
+  if (parsedError && parsedError.trim()) return parsedError.trim().slice(0, 500);
+  const errText = stderr.trim() || stdout.trim();
+  if (errText) return errText.slice(0, 500);
+  return `Process exited with code ${exitCode ?? 'null'}`;
+}
+
+function parseJsonObjectLenient(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Fallback: some CLIs or hooks may emit non-JSON banner lines before the final JSON line.
+    const lines = trimmed.split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i].trim();
+      if (!line.startsWith('{') || !line.endsWith('}')) continue;
+      try {
+        const parsed: unknown = JSON.parse(line);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Keep scanning upward
+      }
+    }
+  }
+  return null;
+}
+
+export function parseClaudeOutput(params: {
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  settings?: Record<string, unknown> | null;
+  env?: NodeJS.ProcessEnv;
+}): ParsedAgentResult {
+  const { stdout, stderr, exitCode, timedOut, settings = null, env = process.env } = params;
+  if (timedOut) {
+    return {
+      status: 'timeout',
+      text: '',
+      runtimeModel: null,
+      runtimeEffort: resolveClaudeEffort(settings, env, null),
+      sessionId: null,
+      error: 'Timed out waiting for claude CLI',
+      usage: null,
+    };
+  }
+
+  const obj = parseJsonObjectLenient(stdout);
+
+  let runtimeModel: string | null = null;
+  if (obj?.modelUsage && typeof obj.modelUsage === 'object' && !Array.isArray(obj.modelUsage)) {
+    const entries = Object.entries(obj.modelUsage as Record<string, unknown>);
+    if (entries.length > 0) {
+      // Pick the primary model by highest costUSD, falling back to highest total tokens.
+      const scoreEntry = (val: unknown): number => {
+        if (!val || typeof val !== 'object' || Array.isArray(val)) return -1;
+        const rec = val as Record<string, unknown>;
+        if (typeof rec.costUSD === 'number' && rec.costUSD > 0) return rec.costUSD * 1e9;
+        const tokens =
+          (typeof rec.inputTokens === 'number' ? rec.inputTokens : 0) +
+          (typeof rec.outputTokens === 'number' ? rec.outputTokens : 0) +
+          (typeof rec.cacheReadInputTokens === 'number' ? rec.cacheReadInputTokens : 0) +
+          (typeof rec.cacheCreationInputTokens === 'number' ? rec.cacheCreationInputTokens : 0);
+        return tokens;
+      };
+      entries.sort((a, b) => scoreEntry(b[1]) - scoreEntry(a[1]));
+      const [topKey, topVal] = entries[0];
+      const canonical =
+        topVal && typeof topVal === 'object' && typeof (topVal as Record<string, unknown>).canonicalModel === 'string'
+          ? ((topVal as Record<string, unknown>).canonicalModel as string)
+          : topKey;
+      runtimeModel = canonical;
+    }
+  }
+
+  const runtimeEffort = resolveClaudeEffort(settings, env, runtimeModel);
+  const sessionId = typeof obj?.session_id === 'string' ? obj.session_id : null;
+  const usage =
+    obj?.usage && typeof obj.usage === 'object' && !Array.isArray(obj.usage)
+      ? (obj.usage as Record<string, unknown>)
+      : null;
+
+  const isError = Boolean(obj?.is_error) || exitCode !== 0 || !obj;
+  const resultText = typeof obj?.result === 'string' ? obj.result : '';
+
+  if (isError || !resultText.trim()) {
+    const parsedError =
+      (typeof obj?.result === 'string' && obj?.is_error ? obj.result : null) ||
+      (typeof obj?.api_error_status === 'string' ? `api_error_status=${obj.api_error_status}` : null) ||
+      (!obj && stderr.trim() ? stderr.trim() : null) ||
+      (!obj ? 'Failed to parse claude JSON output' : 'Empty review result from claude');
+    return {
+      status: classifyError({ exitCode, timedOut, stdout, stderr, parsedError }),
+      text: resultText,
+      runtimeModel,
+      runtimeEffort,
+      sessionId,
+      error: summarizeError(parsedError, stderr, stdout, exitCode, timedOut),
+      usage,
+    };
+  }
+
+  return {
+    status: 'ok',
+    text: resultText,
+    runtimeModel,
+    runtimeEffort,
+    sessionId,
+    error: null,
+    usage,
+  };
+}
+
+export function parseCodexOutput(params: {
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  lastMessageText: string;
+  config: AgentConfigInfo;
+}): ParsedAgentResult {
+  const { stdout, stderr, exitCode, timedOut, lastMessageText, config } = params;
+  if (timedOut) {
+    return {
+      status: 'timeout',
+      text: '',
+      runtimeModel: config.configuredModel,
+      runtimeEffort: config.effort,
+      sessionId: null,
+      error: 'Timed out waiting for codex CLI',
+      usage: null,
+    };
+  }
+
+  let threadId: string | null = null;
+  let lastAgentMessage = '';
+  let jsonError: string | null = null;
+  let usage: Record<string, unknown> | null = null;
+
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    try {
+      const evt = JSON.parse(trimmed) as Record<string, unknown>;
+      if (evt.type === 'thread.started' && typeof evt.thread_id === 'string') {
+        threadId = evt.thread_id;
+      } else if (evt.type === 'item.completed' && evt.item && typeof evt.item === 'object') {
+        const item = evt.item as Record<string, unknown>;
+        if (item.type === 'agent_message' && typeof item.text === 'string') {
+          lastAgentMessage = item.text;
+        }
+      } else if (evt.type === 'turn.completed' && evt.usage && typeof evt.usage === 'object') {
+        usage = evt.usage as Record<string, unknown>;
+      } else if (evt.type === 'error' || evt.type === 'turn.failed') {
+        const msg =
+          typeof evt.message === 'string'
+            ? evt.message
+            : evt.error && typeof evt.error === 'object' && typeof (evt.error as Record<string, unknown>).message === 'string'
+              ? ((evt.error as Record<string, unknown>).message as string)
+              : JSON.stringify(evt);
+        jsonError = msg;
+      }
+    } catch {
+      // Ignore non-JSON lines in stdout
+    }
+  }
+
+  const text = lastMessageText.trim() ? lastMessageText : lastAgentMessage;
+  if (exitCode !== 0 || jsonError || !text.trim()) {
+    const parsedError = jsonError || (!text.trim() ? 'Empty review result from codex' : null);
+    return {
+      status: classifyError({ exitCode, timedOut, stdout, stderr, parsedError }),
+      text,
+      runtimeModel: config.configuredModel,
+      runtimeEffort: config.effort,
+      sessionId: threadId,
+      error: summarizeError(parsedError, stderr, stdout, exitCode, timedOut),
+      usage,
+    };
+  }
+
+  return {
+    status: 'ok',
+    text,
+    runtimeModel: config.configuredModel,
+    runtimeEffort: config.effort,
+    sessionId: threadId,
+    error: null,
+    usage,
+  };
+}
+
+export function parseAgyOutput(params: {
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  config: AgentConfigInfo;
+}): ParsedAgentResult {
+  const { stdout, stderr, exitCode, timedOut, config } = params;
+  if (timedOut) {
+    return {
+      status: 'timeout',
+      text: '',
+      runtimeModel: config.configuredModel,
+      runtimeEffort: config.effort,
+      sessionId: null,
+      error: 'Timed out waiting for agy CLI',
+      usage: null,
+    };
+  }
+
+  const obj = parseJsonObjectLenient(stdout);
+
+  const sessionId = typeof obj?.conversation_id === 'string' ? obj.conversation_id : null;
+  const usage =
+    obj?.usage && typeof obj.usage === 'object' && !Array.isArray(obj.usage)
+      ? (obj.usage as Record<string, unknown>)
+      : null;
+  const responseText = typeof obj?.response === 'string' ? obj.response : '';
+  const statusStr = typeof obj?.status === 'string' ? obj.status : null;
+  const runtimeModel =
+    (typeof obj?.model === 'string' && obj.model.trim() ? obj.model.trim() : null) ?? config.configuredModel;
+
+  if (exitCode !== 0 || !obj || (statusStr && statusStr !== 'SUCCESS') || !responseText.trim()) {
+    const parsedError =
+      (typeof obj?.error === 'string' ? obj.error : null) ||
+      (statusStr && statusStr !== 'SUCCESS' ? `agy status=${statusStr}` : null) ||
+      (!obj && stderr.trim() ? stderr.trim() : null) ||
+      (!obj ? 'Failed to parse agy JSON output' : 'Empty review result from agy');
+    return {
+      status: classifyError({ exitCode, timedOut, stdout, stderr, parsedError }),
+      text: responseText,
+      runtimeModel,
+      runtimeEffort: config.effort,
+      sessionId,
+      error: summarizeError(parsedError, stderr, stdout, exitCode, timedOut),
+      usage,
+    };
+  }
+
+  return {
+    status: 'ok',
+    text: responseText,
+    runtimeModel,
+    runtimeEffort: config.effort,
+    sessionId,
+    error: null,
+    usage,
+  };
+}
+
+export function extractOpencodeModelFromExport(exported: unknown): { model: string | null; effort: string | null } {
+  if (!exported || typeof exported !== 'object' || Array.isArray(exported)) {
+    return { model: null, effort: null };
+  }
+  const messages = (exported as Record<string, unknown>).messages;
+  if (!Array.isArray(messages)) return { model: null, effort: null };
+
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) continue;
+    const rec = msg as Record<string, unknown>;
+    if (rec.type !== 'assistant') continue;
+
+    const modelObj = rec.model;
+    if (modelObj && typeof modelObj === 'object' && !Array.isArray(modelObj)) {
+      const m = modelObj as Record<string, unknown>;
+      const providerID = typeof m.providerID === 'string' ? m.providerID : null;
+      const modelID = typeof m.id === 'string' ? m.id : null;
+      const variant =
+        (typeof m.variant === 'string' && m.variant.trim() ? m.variant.trim() : null) ||
+        (typeof rec.variant === 'string' && rec.variant.trim() ? rec.variant.trim() : null);
+      const fullModel = providerID && modelID ? `${providerID}/${modelID}` : modelID;
+      return { model: fullModel, effort: variant };
+    }
+  }
+  return { model: null, effort: null };
+}
+
+export function parseOpencodeOutput(params: {
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  exportedSession?: unknown;
+  config: AgentConfigInfo;
+}): ParsedAgentResult {
+  const { stdout, stderr, exitCode, timedOut, exportedSession = null, config } = params;
+  const exportedMeta = extractOpencodeModelFromExport(exportedSession);
+  const runtimeModel = exportedMeta.model ?? config.configuredModel;
+  const runtimeEffort = exportedMeta.effort ?? config.effort;
+
+  if (timedOut) {
+    return {
+      status: 'timeout',
+      text: '',
+      runtimeModel,
+      runtimeEffort,
+      sessionId: null,
+      error: 'Timed out waiting for opencode CLI',
+      usage: null,
+    };
+  }
+
+  let sessionId: string | null = null;
+  const textChunks: string[] = [];
+  let jsonError: string | null = null;
+  let usage: Record<string, unknown> | null = null;
+
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    try {
+      const evt = JSON.parse(trimmed) as Record<string, unknown>;
+      if (!sessionId && typeof evt.sessionID === 'string') {
+        sessionId = evt.sessionID;
+      }
+      if (evt.type === 'text' && evt.part && typeof evt.part === 'object') {
+        const part = evt.part as Record<string, unknown>;
+        if (typeof part.text === 'string') {
+          textChunks.push(part.text);
+        }
+      } else if (evt.type === 'step_finish' && evt.part && typeof evt.part === 'object') {
+        const part = evt.part as Record<string, unknown>;
+        if (part.tokens && typeof part.tokens === 'object') {
+          usage = part.tokens as Record<string, unknown>;
+        }
+      } else if (evt.type === 'error') {
+        const errObj = evt.error;
+        if (errObj && typeof errObj === 'object' && typeof (errObj as Record<string, unknown>).message === 'string') {
+          jsonError = (errObj as Record<string, unknown>).message as string;
+        } else {
+          jsonError = JSON.stringify(errObj ?? evt);
+        }
+      }
+    } catch {
+      // Ignore non-JSON lines
+    }
+  }
+
+  const text = textChunks.join('');
+  if (exitCode !== 0 || jsonError || !text.trim()) {
+    const parsedError = jsonError || (!text.trim() ? 'Empty review result from opencode' : null);
+    return {
+      status: classifyError({ exitCode, timedOut, stdout, stderr, parsedError }),
+      text,
+      runtimeModel,
+      runtimeEffort,
+      sessionId,
+      error: summarizeError(parsedError, stderr, stdout, exitCode, timedOut),
+      usage,
+    };
+  }
+
+  return {
+    status: 'ok',
+    text,
+    runtimeModel,
+    runtimeEffort,
+    sessionId,
+    error: null,
+    usage,
+  };
+}
+
+function hashFileSafe(filePath: string): string {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (st.isSymbolicLink()) {
+      return `symlink:${fs.readlinkSync(filePath)}`;
+    }
+    if (st.isDirectory()) {
+      return 'dir';
+    }
+    const buf = fs.readFileSync(filePath);
+    return crypto.createHash('sha256').update(buf).digest('hex');
+  } catch {
+    return 'missing';
+  }
+}
+
+export function captureGitSnapshot(cwd: string, ignoreDir?: string): GitWorkspaceSnapshot {
+  let repoRoot: string;
+  try {
+    repoRoot = execFileSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    return { isGitRepo: false, entries: new Map() };
+  }
+
+  let ignoreRelPrefix: string | null = null;
+  if (ignoreDir) {
+    const rel = path.relative(repoRoot, path.resolve(ignoreDir));
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      ignoreRelPrefix = rel.replace(/\\/g, '/').replace(/\/+$/, '');
+    }
+  }
+
+  const raw = execFileSync('git', ['-C', repoRoot, 'status', '--porcelain=v1', '-z', '-uall'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    maxBuffer: 32 * 1024 * 1024,
+  });
+
+  const entries = new Map<string, string>();
+  const tokens = raw.split('\0');
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok) continue;
+    const status = tok.slice(0, 2);
+    const relPath = tok.slice(3);
+    // For renames/copies in -z porcelain format, the next NUL token is the original path.
+    if (status[0] === 'R' || status[0] === 'C' || status[1] === 'R' || status[1] === 'C') {
+      i += 1;
+    }
+    const normalizedRel = relPath.replace(/\\/g, '/');
+    if (
+      ignoreRelPrefix &&
+      (normalizedRel === ignoreRelPrefix || normalizedRel.startsWith(`${ignoreRelPrefix}/`))
+    ) {
+      continue;
+    }
+    const absPath = path.join(repoRoot, relPath);
+    entries.set(relPath, `${status}:${hashFileSafe(absPath)}`);
+  }
+
+  return { isGitRepo: true, entries };
+}
+
+export function diffGitSnapshots(before: GitWorkspaceSnapshot, after: GitWorkspaceSnapshot): string[] {
+  if (!before.isGitRepo || !after.isGitRepo) return [];
+  const mutated: string[] = [];
+  const allKeys = new Set([...before.entries.keys(), ...after.entries.keys()]);
+  for (const key of allKeys) {
+    if (before.entries.get(key) !== after.entries.get(key)) {
+      mutated.push(key);
+    }
+  }
+  mutated.sort();
+  return mutated;
+}
+
+async function runProcess(spec: InvocationSpec, cwd: string, timeoutSec: number): Promise<{
+  exitCode: number | null;
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+}> {
+  const start = Date.now();
+
+  return new Promise((resolve) => {
+    const child = spawn(spec.command, spec.args, {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true,
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let timedOut = false;
+    let settled = false;
+    let killTimer: NodeJS.Timeout | null = null;
+
+    const killGroup = (signal: NodeJS.Signals) => {
+      if (typeof child.pid === 'number') {
+        try {
+          process.kill(-child.pid, signal);
+        } catch {
+          try {
+            child.kill(signal);
+          } catch {
+            // Process already exited
+          }
+        }
+      }
+    };
+
+    const timeoutHandle = setTimeout(() => {
+      timedOut = true;
+      killGroup('SIGTERM');
+      killTimer = setTimeout(() => killGroup('SIGKILL'), KILL_GRACE_MS);
+    }, timeoutSec * 1000);
+
+    child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
+    child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+
+    const finish = (exitCode: number | null, spawnErr?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutHandle);
+      if (killTimer) clearTimeout(killTimer);
+      const stderrBuf = Buffer.concat(stderrChunks).toString('utf8');
+      resolve({
+        exitCode,
+        timedOut,
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: spawnErr ? `${stderrBuf}\n${spawnErr.message}`.trim() : stderrBuf,
+        durationMs: Date.now() - start,
+      });
+    };
+
+    child.on('error', (err) => finish(null, err));
+    child.on('close', (code) => finish(code));
+  });
+}
+
+async function fetchOpencodeExport(sessionId: string, cwd: string): Promise<unknown> {
+  try {
+    const { stdout } = await execFileAsync('opencode', ['session', 'export', sessionId], {
+      cwd,
+      timeout: 15000,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    return JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+}
+
+async function runSingleReviewer(params: {
+  agent: AgentKind;
+  prompt: string;
+  reviewDir: string;
+  roundDir: string;
+  filePrefix: 'blind' | 'verify';
+  cwd: string;
+  timeoutSec: number;
+}): Promise<ReviewerRunRecord> {
+  const { agent, prompt, reviewDir, roundDir, filePrefix, cwd, timeoutSec } = params;
+  const rawDir = path.join(roundDir, 'raw');
+  fs.mkdirSync(rawDir, { recursive: true });
+
+  const outputPath = path.join(roundDir, `${filePrefix}-${agent}.md`);
+  const rawStdoutPath = path.join(rawDir, `${filePrefix}-${agent}.stdout`);
+  const rawStderrPath = path.join(rawDir, `${filePrefix}-${agent}.stderr`);
+  const codexLastPath = path.join(rawDir, `${filePrefix}-${agent}.last.txt`);
+
+  // Clear stale artifacts from any prior rerun of the same round so a failed run cannot read old output.
+  fs.rmSync(codexLastPath, { force: true });
+  fs.rmSync(outputPath, { force: true });
+
+  const config = detectAgentConfig(agent);
+  const spec = buildInvocation({
+    agent,
+    prompt,
+    reviewDir,
+    outputFile: codexLastPath,
+    timeoutSec,
+  });
+
+  const proc = await runProcess(spec, cwd, timeoutSec);
+  fs.writeFileSync(rawStdoutPath, proc.stdout, 'utf8');
+  fs.writeFileSync(rawStderrPath, proc.stderr, 'utf8');
+
+  let parsed: ParsedAgentResult;
+  if (agent === 'claude') {
+    const settings = readJsonSafe(config.source);
+    parsed = parseClaudeOutput({
+      stdout: proc.stdout,
+      stderr: proc.stderr,
+      exitCode: proc.exitCode,
+      timedOut: proc.timedOut,
+      settings,
+      env: process.env,
+    });
+  } else if (agent === 'codex') {
+    const lastMessageText = fs.existsSync(codexLastPath) ? fs.readFileSync(codexLastPath, 'utf8') : '';
+    parsed = parseCodexOutput({
+      stdout: proc.stdout,
+      stderr: proc.stderr,
+      exitCode: proc.exitCode,
+      timedOut: proc.timedOut,
+      lastMessageText,
+      config,
+    });
+  } else if (agent === 'agy') {
+    parsed = parseAgyOutput({
+      stdout: proc.stdout,
+      stderr: proc.stderr,
+      exitCode: proc.exitCode,
+      timedOut: proc.timedOut,
+      config,
+    });
+  } else {
+    // opencode: extract sessionID first, then export session to capture true runtime model/variant.
+    const preliminary = parseOpencodeOutput({
+      stdout: proc.stdout,
+      stderr: proc.stderr,
+      exitCode: proc.exitCode,
+      timedOut: proc.timedOut,
+      config,
+    });
+    const exported = preliminary.sessionId ? await fetchOpencodeExport(preliminary.sessionId, cwd) : null;
+    parsed = parseOpencodeOutput({
+      stdout: proc.stdout,
+      stderr: proc.stderr,
+      exitCode: proc.exitCode,
+      timedOut: proc.timedOut,
+      exportedSession: exported,
+      config,
+    });
+  }
+
+  fs.writeFileSync(outputPath, parsed.text, 'utf8');
+
+  const model = parsed.runtimeModel ?? config.configuredModel ?? 'unknown';
+  const effort = parsed.runtimeEffort ?? config.effort ?? 'default';
+
+  return {
+    agent,
+    status: parsed.status,
+    configuredModel: config.configuredModel,
+    runtimeModel: parsed.runtimeModel,
+    model,
+    effort,
+    durationMs: proc.durationMs,
+    exitCode: proc.exitCode,
+    timedOut: proc.timedOut,
+    sessionId: parsed.sessionId,
+    outputPath,
+    rawStdoutPath,
+    rawStderrPath,
+    error: parsed.error,
+    usage: parsed.usage,
+  };
+}
+
+export function buildGitDiffArgs(options: {
+  base: string;
+  head?: string | null;
+  includeWorkingTree?: boolean;
+  scope: ReviewScope;
+}): string[] {
+  const { base, head = 'HEAD', includeWorkingTree = false, scope } = options;
+  const range = includeWorkingTree ? [base] : [`${base}..${head ?? 'HEAD'}`];
+  const args = ['diff', ...range, '--'];
+
+  if (scope === 'code') {
+    args.push('.', ':!tests/', ':!**/*.test.*', ':!**/*.spec.*', ':!**/__tests__/**');
+  } else if (scope === 'test') {
+    args.push('tests/**', '**/*.test.*', '**/*.spec.*', '**/__tests__/**');
+  } else {
+    args.push('.');
+  }
+  return args;
+}
+
+function collectCaseDirs(cwd: string, destCasesDir: string): string[] {
+  const copied: string[] = [];
+  const skipDirs = new Set(['.git', 'node_modules', 'target', 'dist', 'build', '.next', '.venv', 'vendor']);
+
+  const walk = (dir: string, depth: number) => {
+    if (depth > 4) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      if (skipDirs.has(ent.name)) continue;
+      const full = path.join(dir, ent.name);
+      if (/^(?:cases?|testcases?)$/i.test(ent.name)) {
+        const rel = path.relative(cwd, full).replace(/[/\\]/g, '__');
+        const target = path.join(destCasesDir, rel || ent.name);
+        fs.cpSync(full, target, { recursive: true });
+        copied.push(path.relative(cwd, full));
+      } else {
+        walk(full, depth + 1);
+      }
+    }
+  };
+
+  walk(cwd, 0);
+  return copied;
+}
+
+interface ParsedCliArgs {
+  command: string;
+  flags: Record<string, string | boolean>;
+}
+
+export function parseCliArgs(argv: string[]): ParsedCliArgs {
+  const [command = 'help', ...rest] = argv;
+  const flags: Record<string, string | boolean> = {};
+
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (!arg.startsWith('--')) {
+      throw new Error(`Unexpected positional argument "${arg}". Use --flag value syntax.`);
+    }
+    const eqIdx = arg.indexOf('=');
+    if (eqIdx !== -1) {
+      const key = arg.slice(2, eqIdx);
+      const val = arg.slice(eqIdx + 1);
+      flags[key] = val;
+      continue;
+    }
+    const key = arg.slice(2);
+    const next = rest[i + 1];
+    if (!next || next.startsWith('--')) {
+      flags[key] = true;
+    } else {
+      flags[key] = next;
+      i += 1;
+    }
+  }
+
+  return { command, flags };
+}
+
+function getStringFlag(flags: Record<string, string | boolean>, key: string): string | null {
+  const val = flags[key];
+  return typeof val === 'string' && val.trim() ? val.trim() : null;
+}
+
+function getRequiredStringFlag(flags: Record<string, string | boolean>, key: string): string {
+  const val = getStringFlag(flags, key);
+  if (!val) throw new Error(`Missing required flag --${key}`);
+  return val;
+}
+
+function getNumberFlag(flags: Record<string, string | boolean>, key: string, fallback: number): number {
+  const raw = getStringFlag(flags, key);
+  if (!raw) return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new Error(`Flag --${key} must be a positive integer, got "${raw}"`);
+  }
+  return n;
+}
+
+function printHelp(): void {
+  console.log(`Usage: node --experimental-strip-types --no-warnings review-runner.ts <command> [options]
+
+Commands:
+  detect   --host <agent> [--reviewers <csv>] [--allow-self]
+  prepare  --review-dir <dir> --base <ref> [--head <ref>] [--include-working-tree] [--scope both|test|code] [--cwd <dir>]
+  review   --review-dir <dir> --round <N> --prompt-file <path> (--host <agent> | --reviewers <csv>) [--allow-self] [--timeout-sec 600] [--cwd <dir>]
+  verify   --review-dir <dir> --round <N> --prompts-dir <dir> [--host <agent>] [--min-success <N>] [--timeout-sec 600] [--cwd <dir>]
+
+Exit codes:
+  0  Success (including partial 2/3 success when >=2 reviewers succeeded)
+  1  Usage or runtime error
+  2  Insufficient successful reviewers (<2 for multi-agent review, or <1 for single-agent review)
+  3  Workspace mutation detected (a reviewer modified repository files)`);
+}
+
+async function handleDetect(flags: Record<string, string | boolean>): Promise<number> {
+  const hostRaw = getStringFlag(flags, 'host');
+  const reviewersRaw = getStringFlag(flags, 'reviewers');
+  const allowSelf = Boolean(flags['allow-self']);
+
+  let host: AgentKind | null = null;
+  if (hostRaw) {
+    if (!isAgentKind(hostRaw)) {
+      throw new Error(`Unsupported --host "${hostRaw}". Expected one of: ${ALL_AGENTS.join(', ')}`);
+    }
+    host = hostRaw;
+  }
+
+  const explicitReviewers = reviewersRaw ? parseAgentList(reviewersRaw) : null;
+  const selection =
+    host || explicitReviewers
+      ? selectReviewers({ host, reviewers: explicitReviewers, allowSelf })
+      : { reviewers: [...ALL_AGENTS], minRequiredSuccess: 2 };
+
+  const agents: Record<string, AgentConfigInfo> = {};
+  for (const agent of ALL_AGENTS) {
+    const info = detectAgentConfig(agent);
+    info.available = isCommandAvailable(agent);
+    agents[agent] = info;
+  }
+
+  console.log(
+    JSON.stringify(
+      {
+        host,
+        selectedReviewers: selection.reviewers,
+        minRequiredSuccess: selection.minRequiredSuccess,
+        agents,
+      },
+      null,
+      2,
+    ),
+  );
+  return 0;
+}
+
+async function handlePrepare(flags: Record<string, string | boolean>): Promise<number> {
+  const reviewDir = path.resolve(getRequiredStringFlag(flags, 'review-dir'));
+  const base = getRequiredStringFlag(flags, 'base');
+  const head = getStringFlag(flags, 'head') ?? 'HEAD';
+  const includeWorkingTree = Boolean(flags['include-working-tree']);
+  const scopeRaw = getStringFlag(flags, 'scope') ?? 'both';
+  const cwd = path.resolve(getStringFlag(flags, 'cwd') ?? process.cwd());
+
+  if (!isReviewScope(scopeRaw)) {
+    throw new Error(`Invalid --scope "${scopeRaw}". Expected: both, test, code`);
+  }
+
+  const casesDir = path.join(reviewDir, 'cases');
+  fs.mkdirSync(casesDir, { recursive: true });
+
+  const diffArgs = buildGitDiffArgs({ base, head, includeWorkingTree, scope: scopeRaw });
+  const diffText = execFileSync('git', ['-C', cwd, ...diffArgs], {
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  });
+
+  const diffPath = path.join(reviewDir, 'input.diff');
+  fs.writeFileSync(diffPath, diffText, 'utf8');
+
+  const baseSha = execFileSync('git', ['-C', cwd, 'rev-parse', base], { encoding: 'utf8' }).trim();
+  const headSha = includeWorkingTree
+    ? `${execFileSync('git', ['-C', cwd, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()}+dirty`
+    : execFileSync('git', ['-C', cwd, 'rev-parse', head], { encoding: 'utf8' }).trim();
+
+  const copiedCaseDirs = scopeRaw === 'code' ? [] : collectCaseDirs(cwd, casesDir);
+  const diffLines = diffText ? diffText.split(/\r?\n/).length : 0;
+  const untrackedFiles = includeWorkingTree
+    ? execFileSync('git', ['-C', cwd, 'ls-files', '--others', '--exclude-standard'], {
+        encoding: 'utf8',
+      })
+        .split(/\r?\n/)
+        .filter(Boolean)
+    : [];
+
+  console.log(
+    JSON.stringify(
+      {
+        reviewDir,
+        diffPath,
+        casesDir,
+        scope: scopeRaw,
+        baseSha,
+        headSha,
+        diffBytes: Buffer.byteLength(diffText, 'utf8'),
+        diffLines,
+        largeDiffWarning: diffLines > 3000,
+        copiedCaseDirs,
+        untrackedFiles,
+      },
+      null,
+      2,
+    ),
+  );
+  return 0;
+}
+
+async function handleReview(flags: Record<string, string | boolean>): Promise<number> {
+  const reviewDir = path.resolve(getRequiredStringFlag(flags, 'review-dir'));
+  const round = getNumberFlag(flags, 'round', 1);
+  const promptFile = path.resolve(getRequiredStringFlag(flags, 'prompt-file'));
+  const hostRaw = getStringFlag(flags, 'host');
+  const reviewersRaw = getStringFlag(flags, 'reviewers');
+  const allowSelf = Boolean(flags['allow-self']);
+  const timeoutSec = getNumberFlag(flags, 'timeout-sec', DEFAULT_TIMEOUT_SEC);
+  const cwd = path.resolve(getStringFlag(flags, 'cwd') ?? process.cwd());
+
+  let host: AgentKind | null = null;
+  if (hostRaw) {
+    if (!isAgentKind(hostRaw)) {
+      throw new Error(`Unsupported --host "${hostRaw}". Expected one of: ${ALL_AGENTS.join(', ')}`);
+    }
+    host = hostRaw;
+  }
+
+  const explicitReviewers = reviewersRaw ? parseAgentList(reviewersRaw) : null;
+  const { reviewers, minRequiredSuccess } = selectReviewers({
+    host,
+    reviewers: explicitReviewers,
+    allowSelf,
+  });
+
+  const prompt = fs.readFileSync(promptFile, 'utf8');
+  if (!prompt.trim()) {
+    throw new Error(`Prompt file is empty: ${promptFile}`);
+  }
+
+  const roundDir = path.join(reviewDir, `round-${round}`);
+  fs.mkdirSync(roundDir, { recursive: true });
+
+  const beforeSnap = captureGitSnapshot(cwd, reviewDir);
+  const startedAt = new Date().toISOString();
+
+  const results = await Promise.all(
+    reviewers.map((agent) =>
+      runSingleReviewer({
+        agent,
+        prompt,
+        reviewDir,
+        roundDir,
+        filePrefix: 'blind',
+        cwd,
+        timeoutSec,
+      }),
+    ),
+  );
+
+  const finishedAt = new Date().toISOString();
+  const afterSnap = captureGitSnapshot(cwd, reviewDir);
+  const mutatedFiles = diffGitSnapshots(beforeSnap, afterSnap);
+  const workspaceMutated = mutatedFiles.length > 0;
+
+  const succeededCount = results.filter((r) => r.status === 'ok').length;
+  const failedCount = results.length - succeededCount;
+  const sufficient = succeededCount >= minRequiredSuccess;
+  const partial = failedCount > 0 && sufficient;
+
+  const manifest: RunManifest = {
+    phase: 'review',
+    round,
+    host,
+    requestedReviewers: reviewers,
+    minRequiredSuccess,
+    succeededCount,
+    failedCount,
+    partial,
+    sufficient,
+    workspaceMutated,
+    mutatedFiles,
+    startedAt,
+    finishedAt,
+    hostConfig: host ? detectAgentConfig(host) : null,
+    results,
+  };
+
+  const manifestPath = path.join(roundDir, 'blind-manifest.json');
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+
+  console.log(JSON.stringify({ manifestPath, ...manifest }, null, 2));
+
+  if (workspaceMutated) return 3;
+  if (!sufficient) return 2;
+  return 0;
+}
+
+async function handleVerify(flags: Record<string, string | boolean>): Promise<number> {
+  const reviewDir = path.resolve(getRequiredStringFlag(flags, 'review-dir'));
+  const round = getNumberFlag(flags, 'round', 1);
+  const promptsDir = path.resolve(getRequiredStringFlag(flags, 'prompts-dir'));
+  const hostRaw = getStringFlag(flags, 'host');
+  const timeoutSec = getNumberFlag(flags, 'timeout-sec', DEFAULT_TIMEOUT_SEC);
+  const cwd = path.resolve(getStringFlag(flags, 'cwd') ?? process.cwd());
+
+  let host: AgentKind | null = null;
+  if (hostRaw) {
+    if (!isAgentKind(hostRaw)) {
+      throw new Error(`Unsupported --host "${hostRaw}". Expected one of: ${ALL_AGENTS.join(', ')}`);
+    }
+    host = hostRaw;
+  }
+
+  const entries = fs.readdirSync(promptsDir, { withFileTypes: true });
+  const jobs: Array<{ agent: AgentKind; prompt: string }> = [];
+  for (const ent of entries) {
+    if (!ent.isFile() || !ent.name.endsWith('.txt')) continue;
+    const baseName = ent.name.slice(0, -4).toLowerCase();
+    if (!isAgentKind(baseName)) {
+      throw new Error(
+        `Unknown verify prompt file "${ent.name}" in ${promptsDir}. Expected <agent>.txt where agent is one of: ${ALL_AGENTS.join(', ')}`,
+      );
+    }
+    const promptPath = path.join(promptsDir, ent.name);
+    if (host && baseName === host) {
+      throw new Error(`Refusing verify prompt for host agent "${host}" (${promptPath})`);
+    }
+    const prompt = fs.readFileSync(promptPath, 'utf8');
+    if (prompt.trim()) {
+      jobs.push({ agent: baseName, prompt });
+    }
+  }
+  jobs.sort((a, b) => ALL_AGENTS.indexOf(a.agent) - ALL_AGENTS.indexOf(b.agent));
+
+  if (jobs.length === 0) {
+    throw new Error(`No non-empty <agent>.txt verify prompt files found in ${promptsDir}`);
+  }
+
+  // Verify runs only for reviewers that had missed findings; default min success is 1
+  // (individual verify failures are recorded in the table without discarding Step 1 reports).
+  const minRequiredSuccess = flags['min-success']
+    ? getNumberFlag(flags, 'min-success', 1)
+    : 1;
+
+  const roundDir = path.join(reviewDir, `round-${round}`);
+  fs.mkdirSync(roundDir, { recursive: true });
+
+  const beforeSnap = captureGitSnapshot(cwd, reviewDir);
+  const startedAt = new Date().toISOString();
+
+  const results = await Promise.all(
+    jobs.map((job) =>
+      runSingleReviewer({
+        agent: job.agent,
+        prompt: job.prompt,
+        reviewDir,
+        roundDir,
+        filePrefix: 'verify',
+        cwd,
+        timeoutSec,
+      }),
+    ),
+  );
+
+  const finishedAt = new Date().toISOString();
+  const afterSnap = captureGitSnapshot(cwd, reviewDir);
+  const mutatedFiles = diffGitSnapshots(beforeSnap, afterSnap);
+  const workspaceMutated = mutatedFiles.length > 0;
+
+  const succeededCount = results.filter((r) => r.status === 'ok').length;
+  const failedCount = results.length - succeededCount;
+  const sufficient = succeededCount >= minRequiredSuccess;
+  const partial = failedCount > 0 && sufficient;
+
+  const manifest: RunManifest = {
+    phase: 'verify',
+    round,
+    host,
+    requestedReviewers: jobs.map((j) => j.agent),
+    minRequiredSuccess,
+    succeededCount,
+    failedCount,
+    partial,
+    sufficient,
+    workspaceMutated,
+    mutatedFiles,
+    startedAt,
+    finishedAt,
+    hostConfig: host ? detectAgentConfig(host) : null,
+    results,
+  };
+
+  const manifestPath = path.join(roundDir, 'verify-manifest.json');
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+
+  console.log(JSON.stringify({ manifestPath, ...manifest }, null, 2));
+
+  if (workspaceMutated) return 3;
+  if (!sufficient) return 2;
+  return 0;
+}
+
+async function main(): Promise<void> {
+  try {
+    const { command, flags } = parseCliArgs(process.argv.slice(2));
+    if (command === 'help' || command === '--help' || command === '-h' || flags.help) {
+      printHelp();
+      process.exit(0);
+    }
+
+    let code = 0;
+    if (command === 'detect') {
+      code = await handleDetect(flags);
+    } else if (command === 'prepare') {
+      code = await handlePrepare(flags);
+    } else if (command === 'review') {
+      code = await handleReview(flags);
+    } else if (command === 'verify') {
+      code = await handleVerify(flags);
+    } else {
+      throw new Error(`Unknown command "${command}". Run with --help for usage.`);
+    }
+    process.exit(code);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`ERROR: ${msg}`);
+    process.exit(1);
+  }
+}
+
+const isMain =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isMain) {
+  void main();
+}
