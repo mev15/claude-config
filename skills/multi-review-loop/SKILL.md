@@ -67,6 +67,8 @@ chmod 0700 "$REVIEW_DIR" && echo "$REVIEW_DIR"
 
 记住展开后的 `$REVIEW_DIR` 绝对路径（写进 prompt 给外部 reviewer 的路径必须全部展开）。
 
+**非代码 / 纯文档 Diff 前置跳过检查**（除非用户显式要求审查文档）：先运行 `git diff --name-only <BASE_REF>...HEAD` 检查全部变更文件路径。若变更列表为空，或**所有文件均为纯非代码/文档/素材文件**（如 `.md`、`.mdx`、`.txt`、`.rst`、`.adoc`、`.pdf`、`.png`、`.jpg`、`.jpeg`、`.gif`、`.svg`、`.webp`、`.ico`、`.canvas`、`.excalidraw`，且不包含任何源代码、测试、合约、脚本、SQL、CI/工作流或构建/运行配置），**直接跳过本次多模型审查并结束**——不调用外部 3 个 reviewer、不改代码、不发噪音 PR 评论。
+
 探测本机 4 个 agent 的配置并导出 diff（默认 `--scope both`；若有未提交改动可加 `--include-working-tree`）：
 
 ```bash
