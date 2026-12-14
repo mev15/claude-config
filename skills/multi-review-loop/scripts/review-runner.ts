@@ -606,6 +606,7 @@ export function parseCodexOutput(params: {
 
   let threadId: string | null = null;
   let lastAgentMessage = '';
+  let sawTurnCompleted = false;
   let jsonError: string | null = null;
   let jsonlModel: string | null = null;
   let usage: Record<string, unknown> | null = null;
@@ -625,8 +626,11 @@ export function parseCodexOutput(params: {
         if (item.type === 'agent_message' && typeof item.text === 'string') {
           lastAgentMessage = item.text;
         }
-      } else if (evt.type === 'turn.completed' && evt.usage && typeof evt.usage === 'object') {
-        usage = evt.usage as Record<string, unknown>;
+      } else if (evt.type === 'turn.completed') {
+        sawTurnCompleted = true;
+        if (evt.usage && typeof evt.usage === 'object') {
+          usage = evt.usage as Record<string, unknown>;
+        }
       } else if (evt.type === 'error' || evt.type === 'turn.failed') {
         const msg =
           typeof evt.message === 'string'
@@ -645,12 +649,18 @@ export function parseCodexOutput(params: {
   const modelSource: MetadataSource = jsonlModel ? 'runtime' : config.configuredModel ? 'config' : 'unknown';
   const effortSource: MetadataSource = config.effort ? 'config' : 'unknown';
 
-  const text = lastMessageText.trim() ? lastMessageText : lastAgentMessage;
-  if (exitCode !== 0 || jsonError || !text.trim()) {
+  const hasFinalFile = lastMessageText.trim().length > 0;
+  // Require turn.completed when relying on JSONL output (no -o final artifact) so mid-turn progress
+  // messages from an interrupted stream are never misclassified as a completed review.
+  const incompleteStream = !hasFinalFile && !sawTurnCompleted && lastAgentMessage.trim().length > 0;
+  const text = hasFinalFile ? lastMessageText : sawTurnCompleted ? lastAgentMessage : '';
+
+  if (exitCode !== 0 || jsonError || incompleteStream || !text.trim()) {
     const rawErrorEvidence = jsonError;
     const displayFallback =
       rawErrorEvidence ||
       (stderr.trim() ? stderr.trim() : null) ||
+      (incompleteStream ? 'Incomplete Codex JSONL stream (missing turn.completed event)' : null) ||
       (!text.trim() ? 'Empty review result from codex' : null);
     return {
       status: classifyError({ exitCode, timedOut, stdout, stderr, parsedError: rawErrorEvidence }),
@@ -808,7 +818,10 @@ export function parseOpencodeOutput(params: {
   }
 
   let sessionId: string | null = null;
-  const textChunks: string[] = [];
+  let currentStepTexts: string[] = [];
+  let lastFinishedStepTexts: string[] = [];
+  let sawStepFinish = false;
+  let lastStepFinishReason: string | null = null;
   let jsonError: string | null = null;
   let usage: Record<string, unknown> | null = null;
 
@@ -820,13 +833,18 @@ export function parseOpencodeOutput(params: {
       if (!sessionId && typeof evt.sessionID === 'string') {
         sessionId = evt.sessionID;
       }
-      if (evt.type === 'text' && evt.part && typeof evt.part === 'object') {
+      if (evt.type === 'step_start') {
+        currentStepTexts = [];
+      } else if (evt.type === 'text' && evt.part && typeof evt.part === 'object') {
         const part = evt.part as Record<string, unknown>;
         if (typeof part.text === 'string') {
-          textChunks.push(part.text);
+          currentStepTexts.push(part.text);
         }
       } else if (evt.type === 'step_finish' && evt.part && typeof evt.part === 'object') {
         const part = evt.part as Record<string, unknown>;
+        sawStepFinish = true;
+        lastStepFinishReason = typeof part.reason === 'string' ? part.reason.trim().toLowerCase() : null;
+        lastFinishedStepTexts = [...currentStepTexts];
         if (part.tokens && typeof part.tokens === 'object') {
           usage = part.tokens as Record<string, unknown>;
         }
@@ -843,12 +861,24 @@ export function parseOpencodeOutput(params: {
     }
   }
 
-  const text = textChunks.join('');
-  if (exitCode !== 0 || jsonError || !text.trim()) {
+  // Only treat text from the final completed step as the final review report, and reject
+  // non-terminal finish reasons (e.g. tool-calls, length/max_tokens truncation, error/cancelled).
+  const isTerminalReason =
+    lastStepFinishReason === null || lastStepFinishReason === 'stop' || lastStepFinishReason === 'end_turn';
+  const incompleteReason =
+    !sawStepFinish
+      ? 'Incomplete OpenCode JSONL stream (missing step_finish event)'
+      : !isTerminalReason
+        ? `Incomplete OpenCode JSONL stream (non-terminal step_finish reason=${lastStepFinishReason})`
+        : null;
+  const text = sawStepFinish && isTerminalReason ? lastFinishedStepTexts.join('') : '';
+
+  if (exitCode !== 0 || jsonError || incompleteReason || !text.trim()) {
     const rawErrorEvidence = jsonError;
     const displayFallback =
       rawErrorEvidence ||
       (stderr.trim() ? stderr.trim() : null) ||
+      incompleteReason ||
       (!text.trim() ? 'Empty review result from opencode' : null);
     return {
       status: classifyError({ exitCode, timedOut, stdout, stderr, parsedError: rawErrorEvidence }),
@@ -924,12 +954,53 @@ function ensureSecureDir(dirPath: string): void {
   }
 }
 
+const NOFOLLOW_WRITE_FLAGS =
+  fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0);
+
 function writeSecureFile(filePath: string, content: string): void {
-  fs.writeFileSync(filePath, content, { encoding: 'utf8', mode: 0o600 });
+  const fd = fs.openSync(filePath, NOFOLLOW_WRITE_FLAGS, 0o600);
+  try {
+    fs.writeFileSync(fd, content, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
   try {
     fs.chmodSync(filePath, 0o600);
   } catch {
     // Ignore chmod errors on virtual/read-only filesystems
+  }
+}
+
+function assertSubpathContainedNoSymlink(targetPath: string, containerDir: string): void {
+  const resolvedContainer = path.resolve(containerDir);
+  const resolvedTarget = path.resolve(targetPath);
+  const rel = path.relative(resolvedContainer, resolvedTarget);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`Refusing path "${targetPath}" outside container "${containerDir}"`);
+  }
+
+  // Reject any symlink along the relative segments inside containerDir.
+  const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
+  let cur = resolvedContainer;
+  for (const seg of segments) {
+    cur = path.join(cur, seg);
+    try {
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing symlinked path inside review session: "${cur}"`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        break;
+      }
+      throw err;
+    }
+  }
+
+  const realContainer = safeRealpath(resolvedContainer);
+  const realTarget = safeRealpath(resolvedTarget);
+  if (!isPathInsideOrEqual(realTarget, realContainer)) {
+    throw new Error(`Refusing path "${targetPath}" resolving outside review session "${realContainer}"`);
   }
 }
 
@@ -1060,12 +1131,16 @@ function ensureOwnedRoundDir(params: {
 }): void {
   const { reviewDir, roundDir, repoRoot } = params;
   const { owned } = ensureOwnedReviewDir({ reviewDir, repoRoot, requireOwnership: false });
+  assertSubpathContainedNoSymlink(roundDir, reviewDir);
   const realRoundDir = safeRealpath(roundDir);
   if (repoRoot && isPathInsideOrEqual(repoRoot, realRoundDir)) {
     throw new Error(`Refusing round directory "${roundDir}": it equals or contains repository root "${repoRoot}".`);
   }
 
   if (owned) {
+    if (fs.existsSync(roundDir) && !fs.lstatSync(roundDir).isDirectory()) {
+      throw new Error(`Round path "${roundDir}" exists and is not a directory`);
+    }
     ensureSecureDir(roundDir);
     return;
   }
@@ -1352,7 +1427,7 @@ async function runProcess(params: {
   let stdoutFd: number;
   let stderrFd: number;
   try {
-    stdoutFd = fs.openSync(rawStdoutPath, 'w', 0o600);
+    stdoutFd = fs.openSync(rawStdoutPath, NOFOLLOW_WRITE_FLAGS, 0o600);
   } catch (err) {
     return {
       exitCode: null,
@@ -1366,7 +1441,7 @@ async function runProcess(params: {
     };
   }
   try {
-    stderrFd = fs.openSync(rawStderrPath, 'w', 0o600);
+    stderrFd = fs.openSync(rawStderrPath, NOFOLLOW_WRITE_FLAGS, 0o600);
   } catch (err) {
     try {
       fs.closeSync(stdoutFd);
@@ -1419,11 +1494,29 @@ async function runProcess(params: {
     });
 
   return new Promise((resolve) => {
-    const child = spawn(spec.command, spec.args, {
-      cwd,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: true,
-    });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(spec.command, spec.args, {
+        cwd,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: true,
+      });
+    } catch (spawnErr) {
+      const msg = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
+      void Promise.all([closeStream(stdoutStream), closeStream(stderrStream)]).then(() => {
+        resolve({
+          exitCode: null,
+          timedOut: false,
+          stdout: '',
+          stderr: msg,
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          ioError,
+          durationMs: Date.now() - start,
+        });
+      });
+      return;
+    }
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
@@ -1595,7 +1688,6 @@ async function scanFileLinesBounded(
     oversized = false;
     if (keepGoing === false) {
       stopped = true;
-      stream.destroy();
     }
   };
 
@@ -1630,6 +1722,7 @@ async function scanFileLinesBounded(
         offset = end;
       }
     }
+    if (stopped) break;
   }
 
   if (!stopped && (lineBytes > 0 || oversized)) {
@@ -1649,7 +1742,9 @@ async function readTruncatedStreamSummary(params: {
       let limitError: string | null = null;
       let sawErrorEvent = false;
       let sawTurnCompleted = false;
-      let sawTextEvent = false;
+      let currentStepHasText = false;
+      let lastFinishedStepHasText = false;
+      let sawStepFinish = false;
       let lastStepFinishReason: string | null = null;
       let lastNonEmptyMalformed = false;
       let oversizedCriticalLine = false;
@@ -1663,7 +1758,7 @@ async function readTruncatedStreamSummary(params: {
           // fail closed if an oversized line looks like a final message or error event.
           const isCritical =
             agent === 'opencode'
-              ? /"type"\s*:\s*"(?:text|error|step_finish)"/.test(trimmedPrefix)
+              ? /"type"\s*:\s*"(?:text|error|step_finish|step_start)"/.test(trimmedPrefix)
               : /"type"\s*:\s*"(?:error|turn\.failed|turn\.completed)"|"type"\s*:\s*"agent_message"/.test(trimmedPrefix);
           if (isCritical) {
             oversizedCriticalLine = true;
@@ -1697,21 +1792,29 @@ async function readTruncatedStreamSummary(params: {
 
         let keep = false;
         if (agent === 'opencode') {
-          if (evt.type === 'text') {
-            sawTextEvent = true;
+          if (evt.type === 'step_start') {
+            currentStepHasText = false;
+            keep = true;
+          } else if (evt.type === 'text') {
+            const part = evt.part;
+            if (part && typeof part === 'object' && typeof (part as Record<string, unknown>).text === 'string' && ((part as Record<string, unknown>).text as string).trim()) {
+              currentStepHasText = true;
+            }
             keep = true;
           } else if (evt.type === 'error') {
             sawErrorEvent = true;
             keep = true;
           } else if (evt.type === 'step_finish') {
             keep = true;
+            sawStepFinish = true;
+            lastFinishedStepHasText = currentStepHasText;
             const part = evt.part;
             if (part && typeof part === 'object' && !Array.isArray(part)) {
               const reason = (part as Record<string, unknown>).reason;
-              lastStepFinishReason = typeof reason === 'string' ? reason : null;
+              lastStepFinishReason = typeof reason === 'string' ? reason.trim().toLowerCase() : null;
+            } else {
+              lastStepFinishReason = null;
             }
-          } else if (evt.type === 'step_start' && keptLines.length === 0) {
-            keep = true;
           }
         } else {
           if (evt.type === 'thread.started') {
@@ -1763,11 +1866,13 @@ async function readTruncatedStreamSummary(params: {
       }
       if (!sawErrorEvent) {
         if (agent === 'opencode') {
-          if (!sawTextEvent || !lastStepFinishReason || lastStepFinishReason === 'tool-calls') {
+          const isTerminalReason =
+            lastStepFinishReason === null || lastStepFinishReason === 'stop' || lastStepFinishReason === 'end_turn';
+          if (!sawStepFinish || !isTerminalReason || !lastFinishedStepHasText) {
             return {
               ok: false,
               compactStdout: '',
-              error: `Incomplete OpenCode JSONL stream after oversized stdout (final step_finish reason=${lastStepFinishReason ?? 'none'})`,
+              error: `Incomplete OpenCode JSONL stream after oversized stdout (final step_finish reason=${lastStepFinishReason ?? 'none'}, finalStepHasText=${lastFinishedStepHasText})`,
             };
           }
         } else if (agent === 'codex') {
@@ -1918,6 +2023,7 @@ async function runSingleReviewer(params: {
 
   const tryWriteSecure = (filePath: string, content: string): string | null => {
     try {
+      assertSubpathContainedNoSymlink(filePath, roundDir);
       writeSecureFile(filePath, content);
       return null;
     } catch (err) {
@@ -1926,165 +2032,191 @@ async function runSingleReviewer(params: {
   };
 
   try {
+    assertSubpathContainedNoSymlink(rawDir, roundDir);
+    if (fs.existsSync(rawDir) && !fs.lstatSync(rawDir).isDirectory()) {
+      return makeFailureRecord(`Artifact path "${rawDir}" exists and is not a directory`, sandboxMode);
+    }
     ensureSecureDir(rawDir);
+    assertSubpathContainedNoSymlink(codexLastPath, roundDir);
+    assertSubpathContainedNoSymlink(outputPath, roundDir);
+    assertSubpathContainedNoSymlink(rawStdoutPath, roundDir);
+    assertSubpathContainedNoSymlink(rawStderrPath, roundDir);
     // Clear stale artifacts from any prior rerun of the same round so a failed run cannot read old output.
     fs.rmSync(codexLastPath, { force: true });
     fs.rmSync(outputPath, { force: true });
+
+    if (blockedReason) {
+      tryWriteSecure(rawStdoutPath, '');
+      tryWriteSecure(rawStderrPath, blockedReason);
+      tryWriteSecure(outputPath, '');
+      return makeFailureRecord(blockedReason, sandboxMode, 0);
+    }
+
+    const proc = await runProcess({ spec, cwd, timeoutSec, rawStdoutPath, rawStderrPath });
+    if (fs.existsSync(codexLastPath)) {
+      try {
+        assertSubpathContainedNoSymlink(codexLastPath, roundDir);
+        fs.chmodSync(codexLastPath, 0o600);
+      } catch {
+        // Ignore
+      }
+    }
+
+    let effectiveStdout = proc.stdout;
+    let truncationError: string | null = null;
+    if (proc.stdoutTruncated && !proc.timedOut && !proc.ioError) {
+      const recovered = await readTruncatedStreamSummary({ agent, rawStdoutPath });
+      if (recovered.ok) {
+        effectiveStdout = recovered.compactStdout;
+      } else {
+        truncationError = recovered.error;
+      }
+    }
+
+    let parsed: ParsedAgentResult;
+    if (proc.ioError) {
+      parsed = {
+        status: 'error',
+        text: '',
+        runtimeModel: null,
+        runtimeEffort: null,
+        modelSource: config.configuredModel ? 'config' : 'unknown',
+        effortSource: config.effort ? 'config' : 'unknown',
+        sessionId: null,
+        error: proc.ioError,
+        usage: null,
+      };
+    } else if (truncationError) {
+      // Preserve explicit stderr rate-limit classification (e.g. HTTP 429) even when stdout recovery failed.
+      const stderrStatus = proc.stderr.trim()
+        ? classifyError({
+            exitCode: proc.exitCode,
+            timedOut: proc.timedOut,
+            stdout: '',
+            stderr: proc.stderr,
+            parsedError: null,
+          })
+        : 'error';
+      const combinedError = proc.stderr.trim()
+        ? `${truncationError}; stderr: ${proc.stderr.trim().slice(-300)}`
+        : truncationError;
+      parsed = {
+        status: stderrStatus,
+        text: '',
+        runtimeModel: null,
+        runtimeEffort: null,
+        modelSource: config.configuredModel ? 'config' : 'unknown',
+        effortSource: config.effort ? 'config' : 'unknown',
+        sessionId: null,
+        error: combinedError,
+        usage: null,
+      };
+    } else if (agent === 'claude') {
+      const settings = readJsonSafe(config.source);
+      parsed = parseClaudeOutput({
+        stdout: effectiveStdout,
+        stderr: proc.stderr,
+        exitCode: proc.exitCode,
+        timedOut: proc.timedOut,
+        settings,
+        env: process.env,
+      });
+    } else if (agent === 'codex') {
+      let lastMessageText = '';
+      if (fs.existsSync(codexLastPath)) {
+        assertSubpathContainedNoSymlink(codexLastPath, roundDir);
+        lastMessageText = fs.readFileSync(codexLastPath, 'utf8');
+      }
+      parsed = parseCodexOutput({
+        stdout: effectiveStdout,
+        stderr: proc.stderr,
+        exitCode: proc.exitCode,
+        timedOut: proc.timedOut,
+        lastMessageText,
+        config,
+      });
+    } else if (agent === 'agy') {
+      parsed = parseAgyOutput({
+        stdout: effectiveStdout,
+        stderr: proc.stderr,
+        exitCode: proc.exitCode,
+        timedOut: proc.timedOut,
+        config,
+      });
+    } else {
+      // opencode: extract sessionID first, then export session to capture true runtime model/variant.
+      const preliminary = parseOpencodeOutput({
+        stdout: effectiveStdout,
+        stderr: proc.stderr,
+        exitCode: proc.exitCode,
+        timedOut: proc.timedOut,
+        config,
+      });
+      const exported = preliminary.sessionId ? await fetchOpencodeExport(preliminary.sessionId, cwd) : null;
+      parsed = parseOpencodeOutput({
+        stdout: effectiveStdout,
+        stderr: proc.stderr,
+        exitCode: proc.exitCode,
+        timedOut: proc.timedOut,
+        exportedSession: exported,
+        config,
+      });
+    }
+
+    // Isolate per-reviewer disk write errors so a single ENOSPC never rejects Promise.all
+    // or prevents sibling reviewers from finishing and post-run git snapshotting from executing.
+    const writeOutErr = tryWriteSecure(outputPath, parsed.text);
+    if (writeOutErr) {
+      parsed = {
+        ...parsed,
+        status: 'error',
+        error: parsed.error ? `${parsed.error}; ${writeOutErr}` : writeOutErr,
+      };
+    }
+
+    const hasConfirmedRuntimeModel = parsed.modelSource === 'runtime' && Boolean(parsed.runtimeModel);
+    const confirmedRuntimeModel = hasConfirmedRuntimeModel ? parsed.runtimeModel : null;
+    const model = confirmedRuntimeModel ?? config.configuredModel ?? 'unknown';
+    const modelSource: MetadataSource = hasConfirmedRuntimeModel
+      ? 'runtime'
+      : config.configuredModel
+        ? 'config'
+        : 'unknown';
+
+    const hasConfirmedRuntimeEffort = parsed.effortSource === 'runtime' && Boolean(parsed.runtimeEffort);
+    const effort = parsed.runtimeEffort ?? config.effort ?? 'default';
+    const effortSource: MetadataSource = hasConfirmedRuntimeEffort
+      ? 'runtime'
+      : parsed.runtimeEffort || config.effort
+        ? 'config'
+        : 'unknown';
+
+    return {
+      agent,
+      status: parsed.status,
+      configuredModel: config.configuredModel,
+      runtimeModel: confirmedRuntimeModel,
+      model,
+      modelSource,
+      effort,
+      effortSource,
+      sandboxMode,
+      durationMs: proc.durationMs,
+      exitCode: proc.exitCode,
+      timedOut: proc.timedOut,
+      sessionId: parsed.sessionId,
+      outputPath,
+      rawStdoutPath,
+      rawStderrPath,
+      error: parsed.error,
+      usage: parsed.usage,
+    };
   } catch (err) {
     return makeFailureRecord(
-      `Failed preparing reviewer artifact directory (${rawDir}): ${err instanceof Error ? err.message : String(err)}`,
+      `Unexpected reviewer error (${agent}): ${err instanceof Error ? err.message : String(err)}`,
       sandboxMode,
     );
   }
-
-  if (blockedReason) {
-    tryWriteSecure(rawStdoutPath, '');
-    tryWriteSecure(rawStderrPath, blockedReason);
-    tryWriteSecure(outputPath, '');
-    return makeFailureRecord(blockedReason, sandboxMode, 0);
-  }
-
-  const proc = await runProcess({ spec, cwd, timeoutSec, rawStdoutPath, rawStderrPath });
-  if (fs.existsSync(codexLastPath)) {
-    try {
-      fs.chmodSync(codexLastPath, 0o600);
-    } catch {
-      // Ignore
-    }
-  }
-
-  let effectiveStdout = proc.stdout;
-  let truncationError: string | null = null;
-  if (proc.stdoutTruncated && !proc.timedOut && !proc.ioError) {
-    const recovered = await readTruncatedStreamSummary({ agent, rawStdoutPath });
-    if (recovered.ok) {
-      effectiveStdout = recovered.compactStdout;
-    } else {
-      truncationError = recovered.error;
-    }
-  }
-
-  let parsed: ParsedAgentResult;
-  if (proc.ioError) {
-    parsed = {
-      status: 'error',
-      text: '',
-      runtimeModel: null,
-      runtimeEffort: null,
-      modelSource: config.configuredModel ? 'config' : 'unknown',
-      effortSource: config.effort ? 'config' : 'unknown',
-      sessionId: null,
-      error: proc.ioError,
-      usage: null,
-    };
-  } else if (truncationError) {
-    parsed = {
-      status: 'error',
-      text: '',
-      runtimeModel: null,
-      runtimeEffort: null,
-      modelSource: config.configuredModel ? 'config' : 'unknown',
-      effortSource: config.effort ? 'config' : 'unknown',
-      sessionId: null,
-      error: truncationError,
-      usage: null,
-    };
-  } else if (agent === 'claude') {
-    const settings = readJsonSafe(config.source);
-    parsed = parseClaudeOutput({
-      stdout: effectiveStdout,
-      stderr: proc.stderr,
-      exitCode: proc.exitCode,
-      timedOut: proc.timedOut,
-      settings,
-      env: process.env,
-    });
-  } else if (agent === 'codex') {
-    const lastMessageText = fs.existsSync(codexLastPath) ? fs.readFileSync(codexLastPath, 'utf8') : '';
-    parsed = parseCodexOutput({
-      stdout: effectiveStdout,
-      stderr: proc.stderr,
-      exitCode: proc.exitCode,
-      timedOut: proc.timedOut,
-      lastMessageText,
-      config,
-    });
-  } else if (agent === 'agy') {
-    parsed = parseAgyOutput({
-      stdout: effectiveStdout,
-      stderr: proc.stderr,
-      exitCode: proc.exitCode,
-      timedOut: proc.timedOut,
-      config,
-    });
-  } else {
-    // opencode: extract sessionID first, then export session to capture true runtime model/variant.
-    const preliminary = parseOpencodeOutput({
-      stdout: effectiveStdout,
-      stderr: proc.stderr,
-      exitCode: proc.exitCode,
-      timedOut: proc.timedOut,
-      config,
-    });
-    const exported = preliminary.sessionId ? await fetchOpencodeExport(preliminary.sessionId, cwd) : null;
-    parsed = parseOpencodeOutput({
-      stdout: effectiveStdout,
-      stderr: proc.stderr,
-      exitCode: proc.exitCode,
-      timedOut: proc.timedOut,
-      exportedSession: exported,
-      config,
-    });
-  }
-
-  // Isolate per-reviewer disk write errors so a single ENOSPC never rejects Promise.all
-  // or prevents sibling reviewers from finishing and post-run git snapshotting from executing.
-  const writeOutErr = tryWriteSecure(outputPath, parsed.text);
-  if (writeOutErr) {
-    parsed = {
-      ...parsed,
-      status: 'error',
-      error: parsed.error ? `${parsed.error}; ${writeOutErr}` : writeOutErr,
-    };
-  }
-
-  const hasConfirmedRuntimeModel = parsed.modelSource === 'runtime' && Boolean(parsed.runtimeModel);
-  const confirmedRuntimeModel = hasConfirmedRuntimeModel ? parsed.runtimeModel : null;
-  const model = confirmedRuntimeModel ?? config.configuredModel ?? 'unknown';
-  const modelSource: MetadataSource = hasConfirmedRuntimeModel
-    ? 'runtime'
-    : config.configuredModel
-      ? 'config'
-      : 'unknown';
-
-  const hasConfirmedRuntimeEffort = parsed.effortSource === 'runtime' && Boolean(parsed.runtimeEffort);
-  const effort = parsed.runtimeEffort ?? config.effort ?? 'default';
-  const effortSource: MetadataSource = hasConfirmedRuntimeEffort
-    ? 'runtime'
-    : parsed.runtimeEffort || config.effort
-      ? 'config'
-      : 'unknown';
-
-  return {
-    agent,
-    status: parsed.status,
-    configuredModel: config.configuredModel,
-    runtimeModel: confirmedRuntimeModel,
-    model,
-    modelSource,
-    effort,
-    effortSource,
-    sandboxMode,
-    durationMs: proc.durationMs,
-    exitCode: proc.exitCode,
-    timedOut: proc.timedOut,
-    sessionId: parsed.sessionId,
-    outputPath,
-    rawStdoutPath,
-    rawStderrPath,
-    error: parsed.error,
-    usage: parsed.usage,
-  };
 }
 
 export function buildGitDiffArgs(options: {
@@ -2313,6 +2445,7 @@ async function handlePrepare(flags: Record<string, string | boolean>): Promise<n
   ensureOwnedReviewDir({ reviewDir, repoRoot, requireOwnership: true });
   const casesDir = path.join(reviewDir, 'cases');
   if (scopeRaw !== 'code') {
+    assertSubpathContainedNoSymlink(casesDir, reviewDir);
     fs.rmSync(casesDir, { recursive: true, force: true });
     ensureSecureDir(casesDir);
   }
@@ -2329,6 +2462,7 @@ async function handlePrepare(flags: Record<string, string | boolean>): Promise<n
   });
 
   const diffPath = path.join(reviewDir, 'input.diff');
+  assertSubpathContainedNoSymlink(diffPath, reviewDir);
   writeSecureFile(diffPath, diffText);
 
   const headSha = includeWorkingTree ? `${verifiedHeadSha}+dirty` : verifiedHeadSha;
