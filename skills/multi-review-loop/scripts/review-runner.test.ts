@@ -570,6 +570,21 @@ test('buildGitDiffArgs builds expected filters for both, code, and test scopes',
 });
 
 test('captureGitSnapshot & diffGitSnapshots detect edits to clean, untracked, and already-dirty files', (t) => {
+  // Isolate direct in-process git calls from any inherited GIT_* hook environment variables.
+  const savedGitEnv: Array<[string, string | undefined]> = [];
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith('GIT_')) {
+      savedGitEnv.push([key, process.env[key]]);
+      delete process.env[key];
+    }
+  }
+  t.after(() => {
+    for (const [key, val] of savedGitEnv) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
+  });
+
   const repo = initTempGitRepo(t);
   // Dirty one tracked file before snapshot; keep tests/app.test.ts clean before snapshot.
   fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const v = 2;\n');
@@ -634,7 +649,7 @@ for a in "$@"; do
   if [ "$prev" = "-o" ]; then OUT="$a"; fi
   prev="$a"
 done
-if [ -n "$OUT" ]; then printf "Codex reviewed: %s" "$PROMPT" > "$OUT"; fi
+if [ -n "$OUT" ]; then printf "Codex finding ok" > "$OUT"; fi
 echo '{"type":"thread.started","thread_id":"th-fake"}'
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"Codex jsonl fallback"}}'
 echo '{"type":"turn.completed","usage":{"output_tokens":10}}'
@@ -659,7 +674,7 @@ if [ "\${FAKE_FAIL_AGY:-}" = "error" ]; then
   echo "agy internal failure" >&2
   exit 1
 fi
-printf '{"conversation_id":"conv-fake","status":"SUCCESS","response":"Agy reviewed: %s","usage":{"total_tokens":20}}\n' "$PROMPT"
+echo '{"conversation_id":"conv-fake","status":"SUCCESS","response":"Agy finding ok","usage":{"total_tokens":20}}'
 `,
   );
 
@@ -678,7 +693,7 @@ if [ "\${FAKE_FAIL_OPENCODE:-}" = "429" ]; then
   exit 1
 fi
 echo '{"type":"step_start","sessionID":"ses_fake"}'
-printf '{"type":"text","sessionID":"ses_fake","part":{"text":"OpenCode reviewed: %s"}}\n' "$PROMPT"
+echo '{"type":"text","sessionID":"ses_fake","part":{"text":"OpenCode finding ok"}}'
 echo '{"type":"step_finish","sessionID":"ses_fake","part":{"tokens":{"output":15}}}'
 `,
   );
@@ -689,7 +704,7 @@ echo '{"type":"step_finish","sessionID":"ses_fake","part":{"tokens":{"output":15
 PROMPT="\${!#}"
 if [ -z "$PROMPT" ]; then echo "missing prompt" >&2; exit 2; fi
 if [ -n "\${FAKE_CAPTURE_DIR:-}" ]; then printf "%s" "$PROMPT" > "$FAKE_CAPTURE_DIR/claude.prompt"; fi
-printf '{"is_error":false,"session_id":"cl-fake","result":"Claude reviewed: %s","modelUsage":{"claude-fable-5-2":{"canonicalModel":"claude-fable-5-2","costUSD":0.1}}}\n' "$PROMPT"
+echo '{"is_error":false,"session_id":"cl-fake","result":"Claude finding ok","modelUsage":{"claude-fable-5-2":{"canonicalModel":"claude-fable-5-2","costUSD":0.1}}}'
 `,
   );
 
@@ -737,9 +752,10 @@ printf '{"is_error":false,"session_id":"cl-fake","result":"Claude reviewed: %s",
   assert.match(testDiff, /tests\/app\.test\.ts/);
   assert.doesNotMatch(testDiff, /src\/app\.ts/);
 
-  // 2. 3/3 ok (host=claude -> codex, agy, opencode) + verify delivered prompt, output files, and manifest on disk
+  // 2. 3/3 ok (host=claude -> codex, agy, opencode) with realistic multi-line quoted prompt
+  const promptText = 'Please review "input.diff"\nCheck edge cases in line 2.';
   const promptPath = path.join(reviewDir, 'prompt.txt');
-  fs.writeFileSync(promptPath, 'Please review input.diff');
+  fs.writeFileSync(promptPath, promptText);
   const r1 = runRunnerCli(
     ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '1', '--prompt-file', promptPath, '--cwd', repo],
     { cwd: repo, env: baseEnv },
@@ -749,12 +765,12 @@ printf '{"is_error":false,"session_id":"cl-fake","result":"Claude reviewed: %s",
   assert.equal(r1Json.succeededCount, 3);
   assert.equal(r1Json.partial, false);
   assert.equal(r1Json.sufficient, true);
-  assert.equal(fs.readFileSync(path.join(captureDir, 'codex.prompt'), 'utf8'), 'Please review input.diff');
-  assert.equal(fs.readFileSync(path.join(captureDir, 'agy.prompt'), 'utf8'), 'Please review input.diff');
-  assert.equal(fs.readFileSync(path.join(captureDir, 'opencode.prompt'), 'utf8'), 'Please review input.diff');
-  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'blind-codex.md'), 'utf8'), 'Codex reviewed: Please review input.diff');
-  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'blind-agy.md'), 'utf8'), 'Agy reviewed: Please review input.diff');
-  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'blind-opencode.md'), 'utf8'), 'OpenCode reviewed: Please review input.diff');
+  assert.equal(fs.readFileSync(path.join(captureDir, 'codex.prompt'), 'utf8'), promptText);
+  assert.equal(fs.readFileSync(path.join(captureDir, 'agy.prompt'), 'utf8'), promptText);
+  assert.equal(fs.readFileSync(path.join(captureDir, 'opencode.prompt'), 'utf8'), promptText);
+  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'blind-codex.md'), 'utf8'), 'Codex finding ok');
+  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'blind-agy.md'), 'utf8'), 'Agy finding ok');
+  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'blind-opencode.md'), 'utf8'), 'OpenCode finding ok');
   const diskManifest = JSON.parse(fs.readFileSync(r1Json.manifestPath, 'utf8'));
   assert.equal(diskManifest.succeededCount, 3);
   const ocRes = diskManifest.results.find((r: { agent: string }) => r.agent === 'opencode');
@@ -825,7 +841,8 @@ printf '{"is_error":false,"session_id":"cl-fake","result":"Claude reviewed: %s",
   const rSingleJson = JSON.parse(rSingleOk.stdout);
   assert.equal(rSingleJson.minRequiredSuccess, 1);
   assert.equal(rSingleJson.results[0].model, 'claude-fable-5-2');
-  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-6', 'blind-claude.md'), 'utf8'), 'Claude reviewed: Please review input.diff');
+  assert.equal(fs.readFileSync(path.join(captureDir, 'claude.prompt'), 'utf8'), promptText);
+  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-6', 'blind-claude.md'), 'utf8'), 'Claude finding ok');
 
   const rSingleFail = runRunnerCli(
     ['review', '--reviewers', 'codex', '--review-dir', reviewDir, '--round', '7', '--prompt-file', promptPath, '--cwd', repo],
@@ -837,8 +854,10 @@ printf '{"is_error":false,"session_id":"cl-fake","result":"Claude reviewed: %s",
   // 8. verify subcommand: verify per-agent prompt delivery, 2/2 ok, artifacts on disk, and typo rejection
   const verifyPrompts = path.join(reviewDir, 'vprompts');
   fs.mkdirSync(verifyPrompts, { recursive: true });
-  fs.writeFileSync(path.join(verifyPrompts, 'agy.txt'), 'Verify item 1');
-  fs.writeFileSync(path.join(verifyPrompts, 'opencode.txt'), 'Verify item 2');
+  const verifyPromptAgy = 'Verify "item 1"\nCheck caller line 10.';
+  const verifyPromptOc = 'Verify "item 2"\nCheck edge branch.';
+  fs.writeFileSync(path.join(verifyPrompts, 'agy.txt'), verifyPromptAgy);
+  fs.writeFileSync(path.join(verifyPrompts, 'opencode.txt'), verifyPromptOc);
   const vOk = runRunnerCli(
     ['verify', '--host', 'claude', '--review-dir', reviewDir, '--round', '1', '--prompts-dir', verifyPrompts, '--cwd', repo],
     { cwd: repo, env: baseEnv },
@@ -848,10 +867,10 @@ printf '{"is_error":false,"session_id":"cl-fake","result":"Claude reviewed: %s",
   assert.deepEqual(vOkJson.requestedReviewers, ['agy', 'opencode']);
   assert.equal(vOkJson.succeededCount, 2);
   assert.equal(vOkJson.failedCount, 0);
-  assert.equal(fs.readFileSync(path.join(captureDir, 'agy.prompt'), 'utf8'), 'Verify item 1');
-  assert.equal(fs.readFileSync(path.join(captureDir, 'opencode.prompt'), 'utf8'), 'Verify item 2');
-  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'verify-agy.md'), 'utf8'), 'Agy reviewed: Verify item 1');
-  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'verify-opencode.md'), 'utf8'), 'OpenCode reviewed: Verify item 2');
+  assert.equal(fs.readFileSync(path.join(captureDir, 'agy.prompt'), 'utf8'), verifyPromptAgy);
+  assert.equal(fs.readFileSync(path.join(captureDir, 'opencode.prompt'), 'utf8'), verifyPromptOc);
+  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'verify-agy.md'), 'utf8'), 'Agy finding ok');
+  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'verify-opencode.md'), 'utf8'), 'OpenCode finding ok');
   const vDisk = JSON.parse(fs.readFileSync(vOkJson.manifestPath, 'utf8'));
   assert.equal(vDisk.succeededCount, 2);
 
@@ -863,9 +882,21 @@ printf '{"is_error":false,"session_id":"cl-fake","result":"Claude reviewed: %s",
   assert.equal(vBad.exitCode, 1);
   assert.match(vBad.stderr, /Unknown verify prompt file/);
 
-  // 9. Workspace mutation takes precedence over insufficient-reviewers exit code (0/1 ok + mutation -> exit 3)
-  const rMutAndFail = runRunnerCli(
+  // 9a. Workspace mutation on SUCCEEDING review MUST still abort with exit 3
+  const rMutOnOk = runRunnerCli(
     ['review', '--reviewers', 'codex', '--review-dir', reviewDir, '--round', '8', '--prompt-file', promptPath, '--cwd', repo],
+    { cwd: repo, env: { ...baseEnv, FAKE_MUTATE_CODEX: '1' } },
+  );
+  assert.equal(rMutOnOk.exitCode, 3);
+  const rMutOnOkJson = JSON.parse(rMutOnOk.stdout);
+  assert.equal(rMutOnOkJson.workspaceMutated, true);
+  assert.equal(rMutOnOkJson.sufficient, true);
+  assert.deepEqual(rMutOnOkJson.mutatedFiles, ['mutated-by-codex.txt']);
+  fs.rmSync(path.join(repo, 'mutated-by-codex.txt'), { force: true });
+
+  // 9b. Workspace mutation takes precedence over insufficient-reviewers exit code (0/1 ok + mutation -> exit 3)
+  const rMutAndFail = runRunnerCli(
+    ['review', '--reviewers', 'codex', '--review-dir', reviewDir, '--round', '9', '--prompt-file', promptPath, '--cwd', repo],
     { cwd: repo, env: { ...baseEnv, FAKE_MUTATE_CODEX: '1', FAKE_FAIL_CODEX: '429' } },
   );
   assert.equal(rMutAndFail.exitCode, 3);
