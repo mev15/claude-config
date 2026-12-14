@@ -17,7 +17,6 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -112,6 +111,8 @@ const SESSION_MARKER_FILE = '.multi-review-session.json';
 const DEFAULT_TIMEOUT_SEC = 600;
 const KILL_GRACE_MS = 5000;
 const MAX_MEMORY_CAPTURE_BYTES = 16 * 1024 * 1024;
+const MAX_SINGLE_LINE_BYTES = 2 * 1024 * 1024;
+const MAX_STDERR_TAIL_BYTES = 64 * 1024;
 const PROCESS_POLL_MS = 50;
 
 export function isAgentKind(value: string): value is AgentKind {
@@ -985,6 +986,28 @@ function chmodTreeSecure(rootPath: string): void {
   }
 }
 
+function hasValidSessionMarker(dirPath: string): boolean {
+  const markerPath = path.join(dirPath, SESSION_MARKER_FILE);
+  try {
+    const st = fs.lstatSync(markerPath);
+    if (!st.isFile()) return false;
+    const raw = fs.readFileSync(markerPath, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const rec = parsed as Record<string, unknown>;
+    return rec.createdBy === 'multi-review-loop' && typeof rec.createdAt === 'string' && rec.createdAt.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function writeSessionMarker(dirPath: string): void {
+  writeSecureFile(
+    path.join(dirPath, SESSION_MARKER_FILE),
+    JSON.stringify({ createdBy: 'multi-review-loop', createdAt: new Date().toISOString() }, null, 2),
+  );
+}
+
 function ensureOwnedReviewDir(params: {
   reviewDir: string;
   repoRoot: string | null;
@@ -998,13 +1021,9 @@ function ensureOwnedReviewDir(params: {
     );
   }
 
-  const markerPath = path.join(reviewDir, SESSION_MARKER_FILE);
   if (!fs.existsSync(reviewDir)) {
     ensureSecureDir(reviewDir);
-    writeSecureFile(
-      markerPath,
-      JSON.stringify({ createdBy: 'multi-review-loop', createdAt: new Date().toISOString() }, null, 2),
-    );
+    writeSessionMarker(reviewDir);
     return { owned: true };
   }
 
@@ -1013,7 +1032,7 @@ function ensureOwnedReviewDir(params: {
     throw new Error(`--review-dir "${reviewDir}" exists and is not a directory`);
   }
 
-  if (fs.existsSync(markerPath)) {
+  if (hasValidSessionMarker(reviewDir)) {
     ensureSecureDir(reviewDir);
     return { owned: true };
   }
@@ -1021,22 +1040,61 @@ function ensureOwnedReviewDir(params: {
   const existingEntries = fs.readdirSync(reviewDir);
   if (existingEntries.length === 0) {
     ensureSecureDir(reviewDir);
-    writeSecureFile(
-      markerPath,
-      JSON.stringify({ createdBy: 'multi-review-loop', createdAt: new Date().toISOString() }, null, 2),
-    );
+    writeSessionMarker(reviewDir);
     return { owned: true };
   }
 
   if (requireOwnership) {
     throw new Error(
-      `Refusing to prepare into non-empty directory "${reviewDir}" without ${SESSION_MARKER_FILE}. Use a newly created dedicated review directory.`,
+      `Refusing to use non-empty directory "${reviewDir}" without a valid ${SESSION_MARKER_FILE}. Use a newly created dedicated review directory.`,
     );
   }
 
-  // Non-empty external directory without marker during review/verify:
-  // do NOT chmod or delete anything inside reviewDir; only secure runner-created round-N subdirs.
   return { owned: false };
+}
+
+function ensureOwnedRoundDir(params: {
+  reviewDir: string;
+  roundDir: string;
+  repoRoot: string | null;
+}): void {
+  const { reviewDir, roundDir, repoRoot } = params;
+  const { owned } = ensureOwnedReviewDir({ reviewDir, repoRoot, requireOwnership: false });
+  const realRoundDir = safeRealpath(roundDir);
+  if (repoRoot && isPathInsideOrEqual(repoRoot, realRoundDir)) {
+    throw new Error(`Refusing round directory "${roundDir}": it equals or contains repository root "${repoRoot}".`);
+  }
+
+  if (owned) {
+    ensureSecureDir(roundDir);
+    return;
+  }
+
+  // External non-empty reviewDir without a valid session marker:
+  // never touch/chmod reviewDir, and refuse to overwrite an existing non-empty roundDir without a valid marker.
+  if (!fs.existsSync(roundDir)) {
+    ensureSecureDir(roundDir);
+    writeSessionMarker(roundDir);
+    return;
+  }
+
+  const st = fs.lstatSync(roundDir);
+  if (!st.isDirectory()) {
+    throw new Error(`Round path "${roundDir}" exists and is not a directory`);
+  }
+  if (hasValidSessionMarker(roundDir)) {
+    ensureSecureDir(roundDir);
+    return;
+  }
+  if (fs.readdirSync(roundDir).length === 0) {
+    ensureSecureDir(roundDir);
+    writeSessionMarker(roundDir);
+    return;
+  }
+
+  throw new Error(
+    `Refusing to write into existing non-empty directory "${roundDir}" inside unowned reviewDir "${reviewDir}" without a valid ${SESSION_MARKER_FILE}.`,
+  );
 }
 
 export function wrapWithOsReadOnlySandbox(params: {
@@ -1333,26 +1391,31 @@ async function runProcess(params: {
     // Ignore on virtual filesystems
   }
 
-  const stdoutStream = fs.createWriteStream('', { fd: stdoutFd, autoClose: true });
-  const stderrStream = fs.createWriteStream('', { fd: stderrFd, autoClose: true });
+  const stdoutStream = fs.createWriteStream('', { fd: stdoutFd, autoClose: true, emitClose: true });
+  const stderrStream = fs.createWriteStream('', { fd: stderrFd, autoClose: true, emitClose: true });
 
   let ioError: string | null = null;
   let stdoutStreamFailed = false;
   let stderrStreamFailed = false;
 
-  const closeStream = (stream: fs.WriteStream, failed: boolean): Promise<void> =>
+  const closeStream = (stream: fs.WriteStream): Promise<void> =>
     new Promise((res) => {
-      if (failed || stream.writableFinished || stream.destroyed) {
+      if (stream.closed) {
         res();
         return;
       }
-      stream.once('finish', () => res());
-      stream.once('close', () => res());
-      stream.once('error', (err) => {
+      const onErr = (err: Error) => {
         if (!ioError) ioError = `Stream close error: ${err.message}`;
+      };
+      const onClose = () => {
+        stream.removeListener('error', onErr);
         res();
-      });
-      stream.end();
+      };
+      stream.once('close', onClose);
+      stream.on('error', onErr);
+      if (!stream.writableEnded && !stream.destroyed) {
+        stream.end();
+      }
     });
 
   return new Promise((resolve) => {
@@ -1366,6 +1429,7 @@ async function runProcess(params: {
     const stderrChunks: Buffer[] = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
+    let stderrTail = Buffer.alloc(0);
     let stdoutTruncated = false;
     let stderrTruncated = false;
     let stdoutPaused = false;
@@ -1459,6 +1523,18 @@ async function runProcess(params: {
       } else {
         stderrTruncated = true;
       }
+      if (stderrTruncated) {
+        // Retain a bounded 64 KiB tail buffer so late diagnostics (e.g. HTTP 429) are never lost.
+        if (chunk.length >= MAX_STDERR_TAIL_BYTES) {
+          stderrTail = Buffer.from(chunk.subarray(chunk.length - MAX_STDERR_TAIL_BYTES));
+        } else {
+          const combined = Buffer.concat([stderrTail, chunk]);
+          stderrTail =
+            combined.length > MAX_STDERR_TAIL_BYTES
+              ? Buffer.from(combined.subarray(combined.length - MAX_STDERR_TAIL_BYTES))
+              : combined;
+        }
+      }
     });
 
     const finish = (exitCode: number | null, spawnErr?: Error) => {
@@ -1472,12 +1548,12 @@ async function runProcess(params: {
         if (timedOut && drainPromise) {
           await drainPromise;
         }
-        await Promise.all([
-          closeStream(stdoutStream, stdoutStreamFailed),
-          closeStream(stderrStream, stderrStreamFailed),
-        ]);
+        await Promise.all([closeStream(stdoutStream), closeStream(stderrStream)]);
 
-        const stderrBuf = Buffer.concat(stderrChunks).toString('utf8');
+        let stderrBuf = Buffer.concat(stderrChunks).toString('utf8');
+        if (stderrTruncated && stderrTail.length > 0) {
+          stderrBuf = `${stderrBuf}\n...[stderr truncated]...\n${stderrTail.toString('utf8')}`;
+        }
         resolve({
           exitCode,
           timedOut,
@@ -1496,60 +1572,187 @@ async function runProcess(params: {
   });
 }
 
+async function scanFileLinesBounded(
+  filePath: string,
+  maxLineBytes: number,
+  onLine: (line: string | null, prefix: string, oversized: boolean) => boolean | void,
+): Promise<void> {
+  const stream = fs.createReadStream(filePath, { highWaterMark: 64 * 1024 });
+  let lineChunks: Buffer[] = [];
+  let lineBytes = 0;
+  let prefixBuf = Buffer.alloc(0);
+  let oversized = false;
+  let stopped = false;
+
+  const emitLine = () => {
+    if (lineBytes === 0 && !oversized) return;
+    const prefix = prefixBuf.toString('utf8');
+    const text = oversized ? null : Buffer.concat(lineChunks).toString('utf8');
+    const keepGoing = onLine(text, prefix, oversized);
+    lineChunks = [];
+    lineBytes = 0;
+    prefixBuf = Buffer.alloc(0);
+    oversized = false;
+    if (keepGoing === false) {
+      stopped = true;
+      stream.destroy();
+    }
+  };
+
+  for await (const rawChunk of stream) {
+    if (stopped) break;
+    const chunk = rawChunk as Buffer;
+    let offset = 0;
+    while (offset < chunk.length && !stopped) {
+      const nlIdx = chunk.indexOf(0x0a, offset);
+      const end = nlIdx === -1 ? chunk.length : nlIdx;
+      const seg = chunk.subarray(offset, end);
+
+      if (prefixBuf.length < 256) {
+        const need = 256 - prefixBuf.length;
+        prefixBuf = Buffer.concat([prefixBuf, seg.subarray(0, need)]);
+      }
+
+      if (!oversized) {
+        if (lineBytes + seg.length > maxLineBytes) {
+          oversized = true;
+          lineChunks = [];
+        } else if (seg.length > 0) {
+          lineChunks.push(Buffer.from(seg));
+        }
+      }
+      lineBytes += seg.length;
+
+      if (nlIdx !== -1) {
+        emitLine();
+        offset = nlIdx + 1;
+      } else {
+        offset = end;
+      }
+    }
+  }
+
+  if (!stopped && (lineBytes > 0 || oversized)) {
+    emitLine();
+  }
+}
+
 async function readTruncatedStreamSummary(params: {
   agent: AgentKind;
   rawStdoutPath: string;
 }): Promise<{ ok: boolean; compactStdout: string; error: string | null }> {
   const { agent, rawStdoutPath } = params;
   try {
-    const rl = readline.createInterface({
-      input: fs.createReadStream(rawStdoutPath, { encoding: 'utf8' }),
-      crlfDelay: Infinity,
-    });
-
     if (agent === 'opencode' || agent === 'codex') {
       const keptLines: string[] = [];
       let keptBytes = 0;
-      for await (const line of rl) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('{')) continue;
-        // Skip oversized non-essential tool/snapshot JSONL lines; keep only compact event lines needed for parsing.
-        let keep = false;
-        try {
-          const evt = JSON.parse(trimmed) as Record<string, unknown>;
-          if (agent === 'opencode') {
-            keep =
-              evt.type === 'text' ||
-              evt.type === 'error' ||
-              evt.type === 'step_finish' ||
-              (evt.type === 'step_start' && keptLines.length === 0);
-          } else {
-            keep =
-              evt.type === 'thread.started' ||
-              evt.type === 'turn.completed' ||
-              evt.type === 'error' ||
-              evt.type === 'turn.failed' ||
-              (evt.type === 'item.completed' &&
-                evt.item !== null &&
-                typeof evt.item === 'object' &&
-                (evt.item as Record<string, unknown>).type === 'agent_message');
+      let limitError: string | null = null;
+      let sawErrorEvent = false;
+      let sawTurnCompleted = false;
+      let sawTextEvent = false;
+      let lastStepFinishReason: string | null = null;
+      let lastNonEmptyMalformed = false;
+      let oversizedCriticalLine = false;
+
+      await scanFileLinesBounded(rawStdoutPath, MAX_SINGLE_LINE_BYTES, (line, prefix, oversized) => {
+        const trimmedPrefix = prefix.trimStart();
+        if (!trimmedPrefix) return true;
+
+        if (oversized) {
+          // Safely skip oversized non-essential tool/snapshot JSONL lines without JSON.parse;
+          // fail closed if an oversized line looks like a final message or error event.
+          const isCritical =
+            agent === 'opencode'
+              ? /"type"\s*:\s*"(?:text|error|step_finish)"/.test(trimmedPrefix)
+              : /"type"\s*:\s*"(?:error|turn\.failed|turn\.completed)"|"type"\s*:\s*"agent_message"/.test(trimmedPrefix);
+          if (isCritical) {
+            oversizedCriticalLine = true;
+            limitError = `Reviewer ${agent} emitted an oversized (>${MAX_SINGLE_LINE_BYTES} bytes) critical JSONL event`;
+            return false;
           }
-        } catch {
-          keep = false;
+          lastNonEmptyMalformed = false;
+          return true;
         }
+
+        const trimmed = (line ?? '').trim();
+        if (!trimmed) return true;
+        if (!trimmed.startsWith('{')) {
+          lastNonEmptyMalformed = false;
+          return true;
+        }
+
+        let evt: Record<string, unknown>;
+        try {
+          const parsed: unknown = JSON.parse(trimmed);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            lastNonEmptyMalformed = true;
+            return true;
+          }
+          evt = parsed as Record<string, unknown>;
+          lastNonEmptyMalformed = false;
+        } catch {
+          lastNonEmptyMalformed = true;
+          return true;
+        }
+
+        let keep = false;
+        if (agent === 'opencode') {
+          if (evt.type === 'text') {
+            sawTextEvent = true;
+            keep = true;
+          } else if (evt.type === 'error') {
+            sawErrorEvent = true;
+            keep = true;
+          } else if (evt.type === 'step_finish') {
+            keep = true;
+            const part = evt.part;
+            if (part && typeof part === 'object' && !Array.isArray(part)) {
+              const reason = (part as Record<string, unknown>).reason;
+              lastStepFinishReason = typeof reason === 'string' ? reason : null;
+            }
+          } else if (evt.type === 'step_start' && keptLines.length === 0) {
+            keep = true;
+          }
+        } else {
+          if (evt.type === 'thread.started') {
+            keep = true;
+          } else if (evt.type === 'turn.completed') {
+            sawTurnCompleted = true;
+            keep = true;
+          } else if (evt.type === 'error' || evt.type === 'turn.failed') {
+            sawErrorEvent = true;
+            keep = true;
+          } else if (
+            evt.type === 'item.completed' &&
+            evt.item !== null &&
+            typeof evt.item === 'object' &&
+            (evt.item as Record<string, unknown>).type === 'agent_message'
+          ) {
+            keep = true;
+          }
+        }
+
         if (keep) {
           const sz = Buffer.byteLength(trimmed, 'utf8') + 1;
           if (keptBytes + sz > MAX_MEMORY_CAPTURE_BYTES) {
-            rl.close();
-            return {
-              ok: false,
-              compactStdout: '',
-              error: `Reviewer ${agent} final output events exceeded ${MAX_MEMORY_CAPTURE_BYTES} byte safety limit`,
-            };
+            limitError = `Reviewer ${agent} final output events exceeded ${MAX_MEMORY_CAPTURE_BYTES} byte safety limit`;
+            return false;
           }
           keptLines.push(trimmed);
           keptBytes += sz;
         }
+        return true;
+      });
+
+      if (limitError || oversizedCriticalLine) {
+        return { ok: false, compactStdout: '', error: limitError ?? 'Oversized critical JSONL event' };
+      }
+      if (lastNonEmptyMalformed && !sawErrorEvent) {
+        return {
+          ok: false,
+          compactStdout: '',
+          error: `Reviewer ${agent} oversized stdout ended with a truncated/malformed JSON line`,
+        };
       }
       if (keptLines.length === 0) {
         return {
@@ -1558,27 +1761,68 @@ async function readTruncatedStreamSummary(params: {
           error: `Reviewer ${agent} stdout exceeded ${MAX_MEMORY_CAPTURE_BYTES} bytes and contained no parseable JSONL events`,
         };
       }
+      if (!sawErrorEvent) {
+        if (agent === 'opencode') {
+          if (!sawTextEvent || !lastStepFinishReason || lastStepFinishReason === 'tool-calls') {
+            return {
+              ok: false,
+              compactStdout: '',
+              error: `Incomplete OpenCode JSONL stream after oversized stdout (final step_finish reason=${lastStepFinishReason ?? 'none'})`,
+            };
+          }
+        } else if (agent === 'codex') {
+          if (!sawTurnCompleted) {
+            return {
+              ok: false,
+              compactStdout: '',
+              error: 'Incomplete Codex JSONL stream after oversized stdout (missing turn.completed event)',
+            };
+          }
+        }
+      }
       return { ok: true, compactStdout: keptLines.join('\n'), error: null };
     }
 
-    // claude / agy: capture the final valid JSON object line from disk without retaining earlier lines.
+    // claude / agy: capture the final valid JSON object line under bounded per-line memory.
     let lastJsonLine = '';
-    let oversizedFinalLine = false;
-    for await (const line of rl) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) continue;
-      if (Buffer.byteLength(trimmed, 'utf8') > MAX_MEMORY_CAPTURE_BYTES) {
-        oversizedFinalLine = true;
-        continue;
+    let finalLineProblem: string | null = null;
+    await scanFileLinesBounded(rawStdoutPath, MAX_SINGLE_LINE_BYTES, (line, prefix, oversized) => {
+      const trimmedPrefix = prefix.trimStart();
+      if (!trimmedPrefix) return true;
+      if (oversized) {
+        finalLineProblem = `Reviewer ${agent} final output line exceeded ${MAX_SINGLE_LINE_BYTES} byte single-line limit`;
+        lastJsonLine = '';
+        return true;
       }
-      lastJsonLine = trimmed;
-      oversizedFinalLine = false;
-    }
-    if (oversizedFinalLine || !lastJsonLine) {
+      const trimmed = (line ?? '').trim();
+      if (!trimmed) return true;
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        try {
+          const parsed: unknown = JSON.parse(trimmed);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            lastJsonLine = trimmed;
+            finalLineProblem = null;
+            return true;
+          }
+        } catch {
+          // Malformed JSON line
+        }
+        finalLineProblem = `Reviewer ${agent} oversized stdout ended with a malformed JSON object`;
+        lastJsonLine = '';
+      } else if (trimmed.startsWith('{')) {
+        finalLineProblem = `Reviewer ${agent} oversized stdout ended with a truncated JSON object`;
+        lastJsonLine = '';
+      }
+      return true;
+    });
+
+    if (finalLineProblem || !lastJsonLine) {
       return {
         ok: false,
         compactStdout: '',
-        error: `Reviewer ${agent} stdout exceeded ${MAX_MEMORY_CAPTURE_BYTES} bytes and final JSON object could not be recovered`,
+        error:
+          finalLineProblem ??
+          `Reviewer ${agent} stdout exceeded ${MAX_MEMORY_CAPTURE_BYTES} bytes and final JSON object could not be recovered`,
       };
     }
     return { ok: true, compactStdout: lastJsonLine, error: null };
@@ -1629,18 +1873,33 @@ async function runSingleReviewer(params: {
     allowUnsafeReadonly,
   } = params;
   const rawDir = path.join(roundDir, 'raw');
-  ensureSecureDir(rawDir);
-
   const outputPath = path.join(roundDir, `${filePrefix}-${agent}.md`);
   const rawStdoutPath = path.join(rawDir, `${filePrefix}-${agent}.stdout`);
   const rawStderrPath = path.join(rawDir, `${filePrefix}-${agent}.stderr`);
   const codexLastPath = path.join(rawDir, `${filePrefix}-${agent}.last.txt`);
-
-  // Clear stale artifacts from any prior rerun of the same round so a failed run cannot read old output.
-  fs.rmSync(codexLastPath, { force: true });
-  fs.rmSync(outputPath, { force: true });
-
   const config = detectAgentConfig(agent);
+
+  const makeFailureRecord = (errMsg: string, sandboxMode: SandboxMode, durationMs = 0): ReviewerRunRecord => ({
+    agent,
+    status: 'error',
+    configuredModel: config.configuredModel,
+    runtimeModel: null,
+    model: config.configuredModel ?? 'unknown',
+    modelSource: config.configuredModel ? 'config' : 'unknown',
+    effort: config.effort ?? 'default',
+    effortSource: config.effort ? 'config' : 'unknown',
+    sandboxMode,
+    durationMs,
+    exitCode: null,
+    timedOut: false,
+    sessionId: null,
+    outputPath,
+    rawStdoutPath,
+    rawStderrPath,
+    error: errMsg,
+    usage: null,
+  });
+
   const rawSpec = buildInvocation({
     agent,
     prompt,
@@ -1657,30 +1916,32 @@ async function runSingleReviewer(params: {
     allowUnsafeReadonly,
   });
 
-  if (blockedReason) {
-    writeSecureFile(rawStdoutPath, '');
-    writeSecureFile(rawStderrPath, blockedReason);
-    writeSecureFile(outputPath, '');
-    return {
-      agent,
-      status: 'error',
-      configuredModel: config.configuredModel,
-      runtimeModel: null,
-      model: config.configuredModel ?? 'unknown',
-      modelSource: config.configuredModel ? 'config' : 'unknown',
-      effort: config.effort ?? 'default',
-      effortSource: config.effort ? 'config' : 'unknown',
+  const tryWriteSecure = (filePath: string, content: string): string | null => {
+    try {
+      writeSecureFile(filePath, content);
+      return null;
+    } catch (err) {
+      return `Failed writing ${filePath}: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  };
+
+  try {
+    ensureSecureDir(rawDir);
+    // Clear stale artifacts from any prior rerun of the same round so a failed run cannot read old output.
+    fs.rmSync(codexLastPath, { force: true });
+    fs.rmSync(outputPath, { force: true });
+  } catch (err) {
+    return makeFailureRecord(
+      `Failed preparing reviewer artifact directory (${rawDir}): ${err instanceof Error ? err.message : String(err)}`,
       sandboxMode,
-      durationMs: 0,
-      exitCode: null,
-      timedOut: false,
-      sessionId: null,
-      outputPath,
-      rawStdoutPath,
-      rawStderrPath,
-      error: blockedReason,
-      usage: null,
-    };
+    );
+  }
+
+  if (blockedReason) {
+    tryWriteSecure(rawStdoutPath, '');
+    tryWriteSecure(rawStderrPath, blockedReason);
+    tryWriteSecure(outputPath, '');
+    return makeFailureRecord(blockedReason, sandboxMode, 0);
   }
 
   const proc = await runProcess({ spec, cwd, timeoutSec, rawStdoutPath, rawStderrPath });
@@ -1776,7 +2037,16 @@ async function runSingleReviewer(params: {
     });
   }
 
-  writeSecureFile(outputPath, parsed.text);
+  // Isolate per-reviewer disk write errors so a single ENOSPC never rejects Promise.all
+  // or prevents sibling reviewers from finishing and post-run git snapshotting from executing.
+  const writeOutErr = tryWriteSecure(outputPath, parsed.text);
+  if (writeOutErr) {
+    parsed = {
+      ...parsed,
+      status: 'error',
+      error: parsed.error ? `${parsed.error}; ${writeOutErr}` : writeOutErr,
+    };
+  }
 
   const hasConfirmedRuntimeModel = parsed.modelSource === 'runtime' && Boolean(parsed.runtimeModel);
   const confirmedRuntimeModel = hasConfirmedRuntimeModel ? parsed.runtimeModel : null;
@@ -2133,9 +2403,8 @@ async function handleReview(flags: Record<string, string | boolean>): Promise<nu
     );
   }
 
-  ensureOwnedReviewDir({ reviewDir, repoRoot: beforeSnap.repoRoot, requireOwnership: false });
   const roundDir = path.join(reviewDir, `round-${round}`);
-  ensureSecureDir(roundDir);
+  ensureOwnedRoundDir({ reviewDir, roundDir, repoRoot: beforeSnap.repoRoot });
 
   const bwrapAvailable = isBwrapUsable();
   if (!bwrapAvailable && reviewers.some((a) => a === 'agy' || a === 'opencode')) {
@@ -2195,11 +2464,18 @@ async function handleReview(flags: Record<string, string | boolean>): Promise<nu
   };
 
   const manifestPath = path.join(roundDir, 'blind-manifest.json');
-  writeSecureFile(manifestPath, JSON.stringify(manifest, null, 2));
+  let manifestWriteError: string | null = null;
+  try {
+    writeSecureFile(manifestPath, JSON.stringify(manifest, null, 2));
+  } catch (err) {
+    manifestWriteError = `Failed writing ${manifestPath}: ${err instanceof Error ? err.message : String(err)}`;
+    console.error(`ERROR: ${manifestWriteError}`);
+  }
 
-  console.log(JSON.stringify({ manifestPath, ...manifest }, null, 2));
+  console.log(JSON.stringify({ manifestPath, manifestWriteError, ...manifest }, null, 2));
 
   if (workspaceMutated) return 3;
+  if (manifestWriteError) return 1;
   if (!sufficient) return 2;
   return 0;
 }
@@ -2259,9 +2535,8 @@ async function handleVerify(flags: Record<string, string | boolean>): Promise<nu
     );
   }
 
-  ensureOwnedReviewDir({ reviewDir, repoRoot: beforeSnap.repoRoot, requireOwnership: false });
   const roundDir = path.join(reviewDir, `round-${round}`);
-  ensureSecureDir(roundDir);
+  ensureOwnedRoundDir({ reviewDir, roundDir, repoRoot: beforeSnap.repoRoot });
 
   const bwrapAvailable = isBwrapUsable();
   if (!bwrapAvailable && jobs.some((j) => j.agent === 'agy' || j.agent === 'opencode')) {
@@ -2321,11 +2596,18 @@ async function handleVerify(flags: Record<string, string | boolean>): Promise<nu
   };
 
   const manifestPath = path.join(roundDir, 'verify-manifest.json');
-  writeSecureFile(manifestPath, JSON.stringify(manifest, null, 2));
+  let manifestWriteError: string | null = null;
+  try {
+    writeSecureFile(manifestPath, JSON.stringify(manifest, null, 2));
+  } catch (err) {
+    manifestWriteError = `Failed writing ${manifestPath}: ${err instanceof Error ? err.message : String(err)}`;
+    console.error(`ERROR: ${manifestWriteError}`);
+  }
 
-  console.log(JSON.stringify({ manifestPath, ...manifest }, null, 2));
+  console.log(JSON.stringify({ manifestPath, manifestWriteError, ...manifest }, null, 2));
 
   if (workspaceMutated) return 3;
+  if (manifestWriteError) return 1;
   if (!sufficient) return 2;
   return 0;
 }
