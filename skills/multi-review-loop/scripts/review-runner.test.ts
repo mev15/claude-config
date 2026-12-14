@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   buildGitDiffArgs,
@@ -29,21 +29,36 @@ import {
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER_PATH = path.join(SCRIPT_DIR, 'review-runner.ts');
 
-function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+function cleanTestEnv(overrides?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (k.startsWith('GIT_')) continue;
+    if (k.startsWith('FAKE_')) continue;
+    if (k === 'CODEX_HOME' || k === 'ANTHROPIC_MODEL' || k === 'CLAUDE_EFFORT') continue;
+    env[k] = v;
+  }
+  return { ...env, ...overrides };
 }
 
-function initTempGitRepo(): string {
-  const dir = makeTempDir('mrl-git-');
-  execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
-  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
-  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: dir, stdio: 'ignore' });
+function makeTempDir(t: TestContext, prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function initTempGitRepo(t: TestContext): string {
+  const dir = makeTempDir(t, 'mrl-git-');
+  const gitEnv = cleanTestEnv();
+  execFileSync('git', ['init', '-b', 'main'], { cwd: dir, env: gitEnv, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, env: gitEnv, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: dir, env: gitEnv, stdio: 'ignore' });
   fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'tests'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'src', 'app.ts'), 'export const v = 1;\n');
   fs.writeFileSync(path.join(dir, 'tests', 'app.test.ts'), 'export const t = 1;\n');
-  execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
-  execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['add', '.'], { cwd: dir, env: gitEnv, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, env: gitEnv, stdio: 'ignore' });
   return dir;
 }
 
@@ -61,7 +76,7 @@ function runRunnerCli(
       ['--experimental-strip-types', '--no-warnings', RUNNER_PATH, ...args],
       {
         cwd: opts?.cwd ?? process.cwd(),
-        env: opts?.env ?? process.env,
+        env: opts?.env ?? cleanTestEnv(),
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
       },
@@ -155,123 +170,152 @@ test('parseAgyModelAndEffort splits model name and effort suffix', () => {
   assert.deepEqual(parseAgyModelAndEffort(null), { model: null, effort: null });
 });
 
-test('detectAgentConfig reads all 4 agent configs from isolated homeDir', () => {
-  const home = makeTempDir('mrl-home-');
-  try {
-    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
-    fs.writeFileSync(
-      path.join(home, '.codex', 'config.toml'),
-      'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "xhigh"\n',
-    );
+test('detectAgentConfig reads all 4 agent configs from isolated homeDir', (t) => {
+  const home = makeTempDir(t, 'mrl-home-');
+  fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+  fs.writeFileSync(
+    path.join(home, '.codex', 'config.toml'),
+    'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "xhigh"\n',
+  );
 
-    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
-    fs.writeFileSync(
-      path.join(home, '.claude', 'settings.json'),
-      JSON.stringify({
-        model: 'fable',
-        effortLevel: 'xhigh',
-        modelSettings: { 'claude-fable-5-2': { effortLevel: 'high' } },
-      }),
-    );
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  fs.writeFileSync(
+    path.join(home, '.claude', 'settings.json'),
+    JSON.stringify({
+      model: 'fable',
+      effortLevel: 'xhigh',
+      modelSettings: { 'claude-fable-5-2': { effortLevel: 'high' } },
+    }),
+  );
 
-    fs.mkdirSync(path.join(home, '.gemini', 'antigravity-cli'), { recursive: true });
-    fs.writeFileSync(
-      path.join(home, '.gemini', 'antigravity-cli', 'settings.json'),
-      JSON.stringify({ model: 'Gemini 4 Neon (XHigh)' }),
-    );
+  fs.mkdirSync(path.join(home, '.gemini', 'antigravity-cli'), { recursive: true });
+  fs.writeFileSync(
+    path.join(home, '.gemini', 'antigravity-cli', 'settings.json'),
+    JSON.stringify({ model: 'Gemini 4 Neon (XHigh)' }),
+  );
 
-    fs.mkdirSync(path.join(home, '.config', 'opencode'), { recursive: true });
-    fs.writeFileSync(
-      path.join(home, '.config', 'opencode', 'opencode.json'),
-      JSON.stringify({ model: 'provider/custom-model', variant: 'max' }),
-    );
+  fs.mkdirSync(path.join(home, '.config', 'opencode'), { recursive: true });
+  fs.writeFileSync(
+    path.join(home, '.config', 'opencode', 'opencode.json'),
+    JSON.stringify({ model: 'provider/custom-model', variant: 'max' }),
+  );
 
-    const env = {} as NodeJS.ProcessEnv;
-    const codexCfg = detectAgentConfig('codex', { homeDir: home, env });
-    assert.equal(codexCfg.configuredModel, 'gpt-6.3-astra');
-    assert.equal(codexCfg.effort, 'xhigh');
+  const env = {} as NodeJS.ProcessEnv;
+  const codexCfg = detectAgentConfig('codex', { homeDir: home, env });
+  assert.equal(codexCfg.configuredModel, 'gpt-6.3-astra');
+  assert.equal(codexCfg.effort, 'xhigh');
 
-    const claudeCfg = detectAgentConfig('claude', { homeDir: home, env });
-    assert.equal(claudeCfg.configuredModel, 'fable');
-    assert.equal(claudeCfg.effort, 'xhigh');
+  const claudeCfg = detectAgentConfig('claude', { homeDir: home, env });
+  assert.equal(claudeCfg.configuredModel, 'fable');
+  assert.equal(claudeCfg.effort, 'xhigh');
 
-    const agyCfg = detectAgentConfig('agy', { homeDir: home, env });
-    assert.equal(agyCfg.configuredModel, 'Gemini 4 Neon');
-    assert.equal(agyCfg.effort, 'xhigh');
+  const agyCfg = detectAgentConfig('agy', { homeDir: home, env });
+  assert.equal(agyCfg.configuredModel, 'Gemini 4 Neon');
+  assert.equal(agyCfg.effort, 'xhigh');
 
-    const ocCfg = detectAgentConfig('opencode', { homeDir: home, env });
-    assert.equal(ocCfg.configuredModel, 'provider/custom-model');
-    assert.equal(ocCfg.effort, 'max');
+  const ocCfg = detectAgentConfig('opencode', { homeDir: home, env });
+  assert.equal(ocCfg.configuredModel, 'provider/custom-model');
+  assert.equal(ocCfg.effort, 'max');
 
-    // Env overrides for Claude
-    assert.equal(
-      resolveClaudeEffort(
-        { effortLevel: 'low', modelSettings: { 'claude-fable-5-2': { effortLevel: 'high' } } },
-        { CLAUDE_EFFORT: 'max' },
-        'claude-fable-5-2',
-      ),
-      'max',
-    );
-    assert.equal(
-      resolveClaudeEffort(
-        { effortLevel: 'low', modelSettings: { 'claude-fable-5-2': { effortLevel: 'high' } } },
-        {},
-        'claude-fable-5-2',
-      ),
-      'high',
-    );
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
+  assert.equal(
+    resolveClaudeEffort(
+      { effortLevel: 'low', modelSettings: { 'claude-fable-5-2': { effortLevel: 'high' } } },
+      { CLAUDE_EFFORT: 'max' },
+      'claude-fable-5-2',
+    ),
+    'max',
+  );
+  assert.equal(
+    resolveClaudeEffort(
+      { effortLevel: 'low', modelSettings: { 'claude-fable-5-2': { effortLevel: 'high' } } },
+      {},
+      'claude-fable-5-2',
+    ),
+    'high',
+  );
 });
 
-test('buildInvocation uses strict read-only flags and never overrides default model or effort', () => {
+test('buildInvocation produces exact read-only argv arrays with zero model/effort overrides', () => {
   const reviewDir = '/tmp/multi-review/sample';
   const outputFile = '/tmp/multi-review/sample/last.txt';
 
   const codex = buildInvocation({ agent: 'codex', prompt: 'Review diff', reviewDir, outputFile, timeoutSec: 300 });
-  assert.equal(codex.command, 'codex');
-  assert.ok(codex.args.includes('-s') && codex.args.includes('read-only'));
-  assert.ok(codex.args.includes('--ephemeral'));
-  assert.ok(!codex.args.includes('-m') && !codex.args.includes('--model'));
+  assert.deepEqual(codex, {
+    agent: 'codex',
+    command: 'codex',
+    args: [
+      'exec',
+      '-s',
+      'read-only',
+      '--ephemeral',
+      '--skip-git-repo-check',
+      '--json',
+      '-o',
+      outputFile,
+      'Review diff',
+    ],
+    outputFile,
+  });
 
   const claude = buildInvocation({ agent: 'claude', prompt: 'Review diff', reviewDir, outputFile, timeoutSec: 300 });
-  assert.equal(claude.command, 'claude');
-  assert.ok(claude.args.includes('--permission-mode') && claude.args.includes('plan'));
-  assert.ok(claude.args.includes('--disallowedTools'));
-  assert.ok(claude.args.includes('--no-session-persistence'));
-  assert.ok(claude.args.includes('--add-dir') && claude.args.includes(reviewDir));
-  assert.equal(claude.args[claude.args.indexOf('--') + 1], 'Review diff');
-  assert.ok(claude.args.indexOf('--add-dir') < claude.args.indexOf('--'));
-  assert.ok(!claude.args.includes('--model') && !claude.args.includes('--effort'));
+  assert.deepEqual(claude, {
+    agent: 'claude',
+    command: 'claude',
+    args: [
+      '-p',
+      '--permission-mode',
+      'plan',
+      '--disallowedTools',
+      'Edit,Write,NotebookEdit',
+      '--no-session-persistence',
+      '--output-format',
+      'json',
+      '--add-dir',
+      reviewDir,
+      '--',
+      'Review diff',
+    ],
+  });
 
   const agy = buildInvocation({ agent: 'agy', prompt: 'Review diff', reviewDir, outputFile, timeoutSec: 300 });
-  assert.equal(agy.command, 'agy');
-  assert.ok(agy.args.includes('--sandbox'));
-  assert.ok(agy.args.includes('--disable-slash-commands'));
-  assert.ok(agy.args.includes('--add-dir') && agy.args.includes(reviewDir));
-  assert.equal(agy.args[agy.args.indexOf('-p') + 1], 'Review diff');
-  assert.ok(!agy.args.includes('--model') && !agy.args.includes('--effort'));
+  assert.deepEqual(agy, {
+    agent: 'agy',
+    command: 'agy',
+    args: [
+      '--sandbox',
+      '--disable-slash-commands',
+      '--output-format',
+      'json',
+      '--print-timeout',
+      '300s',
+      '--add-dir',
+      reviewDir,
+      '-p',
+      'Review diff',
+    ],
+  });
 
   const oc = buildInvocation({ agent: 'opencode', prompt: 'Review diff', reviewDir, outputFile, timeoutSec: 300 });
-  assert.equal(oc.command, 'opencode');
-  assert.ok(oc.args.includes('--agent') && oc.args.includes('plan'));
-  assert.ok(oc.args.includes('--archived'));
-  assert.ok(!oc.args.includes('-m') && !oc.args.includes('--model'));
+  assert.deepEqual(oc, {
+    agent: 'opencode',
+    command: 'opencode',
+    args: ['run', '--agent', 'plan', '--archived', '--format', 'json', 'Review diff'],
+  });
 
   assert.equal(sanitizePromptArg('-leading-dash'), '\n-leading-dash');
   assert.equal(sanitizePromptArg('normal prompt'), 'normal prompt');
 });
 
-test('parseClaudeOutput selects primary canonicalModel and resolves effort', () => {
+test('parseClaudeOutput selects highest-cost canonicalModel, handles banner/429/timeout/stderr', () => {
+  // Primary model is FIRST (not last), has FEWER tokens than helper, HIGHER cost, and distinct map key vs canonicalModel.
   const stdout = JSON.stringify({
     is_error: false,
     session_id: 'sess-123',
     result: '## Findings\nNone',
     usage: { input_tokens: 10, output_tokens: 20 },
     modelUsage: {
-      'claude-haiku-helper': { canonicalModel: 'claude-haiku-helper', costUSD: 0.001, outputTokens: 50 },
-      'claude-fable-5-2': { canonicalModel: 'claude-fable-5-2', costUSD: 0.55, outputTokens: 200 },
+      'fable-primary-key': { canonicalModel: 'claude-fable-5-2', costUSD: 0.55, outputTokens: 200 },
+      'claude-haiku-helper': { canonicalModel: 'claude-haiku-helper', costUSD: 0.002, outputTokens: 9000 },
     },
   });
   const res = parseClaudeOutput({
@@ -279,13 +323,29 @@ test('parseClaudeOutput selects primary canonicalModel and resolves effort', () 
     stderr: '',
     exitCode: 0,
     timedOut: false,
-    settings: { effortLevel: 'xhigh' },
+    settings: { effortLevel: 'high', modelSettings: { 'claude-fable-5-2': { effortLevel: 'xhigh' } } },
     env: {},
   });
   assert.equal(res.status, 'ok');
   assert.equal(res.runtimeModel, 'claude-fable-5-2');
   assert.equal(res.runtimeEffort, 'xhigh');
   assert.equal(res.text, '## Findings\nNone');
+
+  // Token tie-breaker when costUSD is 0
+  const tokenFallback = parseClaudeOutput({
+    stdout: JSON.stringify({
+      is_error: false,
+      result: 'OK',
+      modelUsage: {
+        'small-model': { canonicalModel: 'small-canonical', costUSD: 0, inputTokens: 10, outputTokens: 20 },
+        'large-model': { canonicalModel: 'large-canonical', costUSD: 0, inputTokens: 500, outputTokens: 300 },
+      },
+    }),
+    stderr: '',
+    exitCode: 0,
+    timedOut: false,
+  });
+  assert.equal(tokenFallback.runtimeModel, 'large-canonical');
 
   // Lenient fallback when a hook prints a banner line before the JSON payload
   const withBanner = parseClaudeOutput({
@@ -299,7 +359,34 @@ test('parseClaudeOutput selects primary canonicalModel and resolves effort', () 
   assert.equal(withBanner.status, 'ok');
   assert.equal(withBanner.runtimeModel, 'claude-fable-5-2');
 
-  // When stdout is empty/non-JSON and stderr has the real CLI error, surface stderr instead of generic parse error
+  // Structured 429 rate-limit error
+  const rateLimited = parseClaudeOutput({
+    stdout: JSON.stringify({
+      is_error: true,
+      api_error_status: '429',
+      result: 'Rate limit exceeded, please retry later',
+    }),
+    stderr: '',
+    exitCode: 1,
+    timedOut: false,
+  });
+  assert.equal(rateLimited.status, 'rate_limited');
+  assert.match(rateLimited.error ?? '', /Rate limit exceeded/);
+
+  // Timeout must short-circuit even when valid stdout exists
+  const timedOut = parseClaudeOutput({
+    stdout,
+    stderr: '',
+    exitCode: null,
+    timedOut: true,
+    settings: { effortLevel: 'xhigh' },
+    env: {},
+  });
+  assert.equal(timedOut.status, 'timeout');
+  assert.equal(timedOut.text, '');
+  assert.equal(timedOut.runtimeEffort, 'xhigh');
+
+  // Non-JSON failure surfaces stderr instead of generic parse error
   const cliStderrErr = parseClaudeOutput({
     stdout: '',
     stderr: 'Error: Invalid argument usage',
@@ -312,7 +399,7 @@ test('parseClaudeOutput selects primary canonicalModel and resolves effort', () 
   assert.match(cliStderrErr.error ?? '', /Invalid argument usage/);
 });
 
-test('parseCodexOutput prefers -o lastMessageText and falls back to JSONL', () => {
+test('parseCodexOutput prefers -o lastMessageText, falls back to JSONL, and classifies 429/timeout', () => {
   const config = { agent: 'codex' as const, configuredModel: 'gpt-6.3-astra', effort: 'xhigh', source: '' };
   const jsonl = [
     JSON.stringify({ type: 'thread.started', thread_id: 'th-1' }),
@@ -352,12 +439,30 @@ test('parseCodexOutput prefers -o lastMessageText and falls back to JSONL', () =
     config,
   });
   assert.equal(rateLimited.status, 'rate_limited');
+
+  const timedOut = parseCodexOutput({
+    stdout: jsonl,
+    stderr: '',
+    exitCode: null,
+    timedOut: true,
+    lastMessageText: 'Partial output before timeout',
+    config,
+  });
+  assert.equal(timedOut.status, 'timeout');
+  assert.equal(timedOut.text, '');
+  assert.equal(timedOut.runtimeModel, 'gpt-6.3-astra');
 });
 
-test('parseAgyOutput and parseOpencodeOutput parse success, runtime model, and errors', () => {
+test('parseAgyOutput and parseOpencodeOutput parse success, runtime model, 429, and timeout', () => {
   const agyCfg = { agent: 'agy' as const, configuredModel: 'Gemini 4 Neon', effort: 'xhigh', source: '' };
+  const agyOkJson = JSON.stringify({
+    conversation_id: 'conv-1',
+    status: 'SUCCESS',
+    response: 'All good',
+    usage: { total_tokens: 100 },
+  });
   const agyOk = parseAgyOutput({
-    stdout: JSON.stringify({ conversation_id: 'conv-1', status: 'SUCCESS', response: 'All good', usage: { total_tokens: 100 } }),
+    stdout: agyOkJson,
     stderr: '',
     exitCode: 0,
     timedOut: false,
@@ -366,6 +471,26 @@ test('parseAgyOutput and parseOpencodeOutput parse success, runtime model, and e
   assert.equal(agyOk.status, 'ok');
   assert.equal(agyOk.text, 'All good');
   assert.equal(agyOk.runtimeModel, 'Gemini 4 Neon');
+
+  const agyRateLimited = parseAgyOutput({
+    stdout: JSON.stringify({ status: 'ERROR', error: 'RESOURCE_EXHAUSTED: 429 quota exceeded' }),
+    stderr: '',
+    exitCode: 1,
+    timedOut: false,
+    config: agyCfg,
+  });
+  assert.equal(agyRateLimited.status, 'rate_limited');
+  assert.match(agyRateLimited.error ?? '', /RESOURCE_EXHAUSTED/);
+
+  const agyTimedOut = parseAgyOutput({
+    stdout: agyOkJson,
+    stderr: '',
+    exitCode: null,
+    timedOut: true,
+    config: agyCfg,
+  });
+  assert.equal(agyTimedOut.status, 'timeout');
+  assert.equal(agyTimedOut.text, '');
 
   const ocCfg = { agent: 'opencode' as const, configuredModel: null, effort: null, source: '' };
   const ocJsonl = [
@@ -405,6 +530,19 @@ test('parseAgyOutput and parseOpencodeOutput parse success, runtime model, and e
     config: ocCfg,
   });
   assert.equal(ocErr.status, 'rate_limited');
+
+  const ocTimedOut = parseOpencodeOutput({
+    stdout: ocJsonl,
+    stderr: '',
+    exitCode: null,
+    timedOut: true,
+    exportedSession: exported,
+    config: ocCfg,
+  });
+  assert.equal(ocTimedOut.status, 'timeout');
+  assert.equal(ocTimedOut.text, '');
+  assert.equal(ocTimedOut.runtimeModel, 'opencode/muse-ember-1.1-free');
+
   assert.equal(classifyError({ exitCode: null, timedOut: true, stdout: '', stderr: '' }), 'timeout');
 });
 
@@ -431,27 +569,24 @@ test('buildGitDiffArgs builds expected filters for both, code, and test scopes',
   ]);
 });
 
-test('captureGitSnapshot & diffGitSnapshots detect edits to clean, untracked, and already-dirty files', () => {
-  const repo = initTempGitRepo();
-  try {
-    // Dirty one tracked file before snapshot
-    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const v = 2;\n');
-    const reviewInsideRepo = path.join(repo, '.tmp-review');
-    fs.mkdirSync(reviewInsideRepo, { recursive: true });
+test('captureGitSnapshot & diffGitSnapshots detect edits to clean, untracked, and already-dirty files', (t) => {
+  const repo = initTempGitRepo(t);
+  // Dirty one tracked file before snapshot; keep tests/app.test.ts clean before snapshot.
+  fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const v = 2;\n');
+  const reviewInsideRepo = path.join(repo, '.tmp-review');
+  fs.mkdirSync(reviewInsideRepo, { recursive: true });
 
-    const before = captureGitSnapshot(repo, reviewInsideRepo);
-    // Writing inside ignoreDir should not trigger mutation
-    fs.writeFileSync(path.join(reviewInsideRepo, 'blind-codex.md'), 'review');
-    assert.deepEqual(diffGitSnapshots(before, captureGitSnapshot(repo, reviewInsideRepo)), []);
+  const before = captureGitSnapshot(repo, reviewInsideRepo);
+  // Writing inside ignoreDir should not trigger mutation
+  fs.writeFileSync(path.join(reviewInsideRepo, 'blind-codex.md'), 'review');
+  assert.deepEqual(diffGitSnapshots(before, captureGitSnapshot(repo, reviewInsideRepo)), []);
 
-    // Mutating already-dirty file + creating untracked file MUST be detected
-    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const v = 3;\n');
-    fs.writeFileSync(path.join(repo, 'rogue.txt'), 'oops\n');
-    const after = captureGitSnapshot(repo, reviewInsideRepo);
-    assert.deepEqual(diffGitSnapshots(before, after), ['rogue.txt', 'src/app.ts']);
-  } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
-  }
+  // Mutate already-dirty file, previously clean tracked file, and create untracked file
+  fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const v = 3;\n');
+  fs.writeFileSync(path.join(repo, 'tests', 'app.test.ts'), 'export const t = 2;\n');
+  fs.writeFileSync(path.join(repo, 'rogue.txt'), 'oops\n');
+  const after = captureGitSnapshot(repo, reviewInsideRepo);
+  assert.deepEqual(diffGitSnapshots(before, after), ['rogue.txt', 'src/app.ts', 'tests/app.test.ts']);
 });
 
 test('parseCliArgs parses flags with spaces, equals, and booleans', () => {
@@ -462,33 +597,36 @@ test('parseCliArgs parses flags with spaces, equals, and booleans', () => {
   assert.equal(parsed.flags['allow-self'], true);
 });
 
-test('E2E runner handles 3/3 ok, 2/3 partial ok, 1/3 insufficient failure, single-reviewer ok, mutation exit 3, and verify', () => {
-  const repo = initTempGitRepo();
-  const fakeBin = makeTempDir('mrl-bin-');
-  const fakeHome = makeTempDir('mrl-home-');
-  const reviewDir = makeTempDir('mrl-rev-');
+test('E2E runner verifies prompt delivery, artifacts, partial/insufficient gates, timeouts, mutation priority, and verify', (t) => {
+  const repo = initTempGitRepo(t);
+  const fakeBin = makeTempDir(t, 'mrl-bin-');
+  const fakeHome = makeTempDir(t, 'mrl-home-');
+  const reviewDir = makeTempDir(t, 'mrl-rev-');
+  const captureDir = makeTempDir(t, 'mrl-cap-');
 
-  try {
-    // Configure fake agent home configs
-    fs.mkdirSync(path.join(fakeHome, '.codex'), { recursive: true });
-    fs.writeFileSync(path.join(fakeHome, '.codex', 'config.toml'), 'model = "gpt-test"\nmodel_reasoning_effort = "xhigh"\n');
-    fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
-    fs.writeFileSync(path.join(fakeHome, '.claude', 'settings.json'), JSON.stringify({ model: 'fable', effortLevel: 'xhigh' }));
-    fs.mkdirSync(path.join(fakeHome, '.gemini', 'antigravity-cli'), { recursive: true });
-    fs.writeFileSync(path.join(fakeHome, '.gemini', 'antigravity-cli', 'settings.json'), JSON.stringify({ model: 'Gemini Test (XHigh)' }));
-    fs.mkdirSync(path.join(fakeHome, '.config', 'opencode'), { recursive: true });
-    fs.writeFileSync(path.join(fakeHome, '.config', 'opencode', 'opencode.json'), JSON.stringify({}));
+  // Configure fake agent home configs
+  fs.mkdirSync(path.join(fakeHome, '.codex'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.codex', 'config.toml'), 'model = "gpt-test"\nmodel_reasoning_effort = "xhigh"\n');
+  fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.claude', 'settings.json'), JSON.stringify({ model: 'fable', effortLevel: 'xhigh' }));
+  fs.mkdirSync(path.join(fakeHome, '.gemini', 'antigravity-cli'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.gemini', 'antigravity-cli', 'settings.json'), JSON.stringify({ model: 'Gemini Test (XHigh)' }));
+  fs.mkdirSync(path.join(fakeHome, '.config', 'opencode'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.config', 'opencode', 'opencode.json'), JSON.stringify({}));
 
-    // Create fake CLI binaries controlled via FAKE_FAIL_<AGENT> and FAKE_MUTATE_<AGENT> env vars
-    writeExecutable(
-      path.join(fakeBin, 'codex'),
-      `#!/usr/bin/env bash
+  // Fake CLI binaries validate non-empty prompt delivery and record received prompts to FAKE_CAPTURE_DIR
+  writeExecutable(
+    path.join(fakeBin, 'codex'),
+    `#!/usr/bin/env bash
+PROMPT="\${!#}"
+if [ -z "$PROMPT" ]; then echo "missing prompt" >&2; exit 2; fi
+if [ -n "\${FAKE_CAPTURE_DIR:-}" ]; then printf "%s" "$PROMPT" > "$FAKE_CAPTURE_DIR/codex.prompt"; fi
+if [ "\${FAKE_MUTATE_CODEX:-}" = "1" ]; then
+  echo "mutated" > mutated-by-codex.txt
+fi
 if [ "\${FAKE_FAIL_CODEX:-}" = "429" ]; then
   echo "HTTP 429 rate limit exceeded" >&2
   exit 1
-fi
-if [ "\${FAKE_MUTATE_CODEX:-}" = "1" ]; then
-  echo "mutated" > mutated-by-codex.txt
 fi
 OUT=""
 prev=""
@@ -496,154 +634,243 @@ for a in "$@"; do
   if [ "$prev" = "-o" ]; then OUT="$a"; fi
   prev="$a"
 done
-if [ -n "$OUT" ]; then printf "Codex finding ok" > "$OUT"; fi
+if [ -n "$OUT" ]; then printf "Codex reviewed: %s" "$PROMPT" > "$OUT"; fi
 echo '{"type":"thread.started","thread_id":"th-fake"}'
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"Codex finding ok"}}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Codex jsonl fallback"}}'
 echo '{"type":"turn.completed","usage":{"output_tokens":10}}'
 `,
-    );
+  );
 
-    writeExecutable(
-      path.join(fakeBin, 'agy'),
-      `#!/usr/bin/env bash
+  writeExecutable(
+    path.join(fakeBin, 'agy'),
+    `#!/usr/bin/env bash
+PROMPT=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-p" ]; then PROMPT="$a"; fi
+  prev="$a"
+done
+if [ -z "$PROMPT" ]; then echo "missing -p prompt" >&2; exit 2; fi
+if [ -n "\${FAKE_CAPTURE_DIR:-}" ]; then printf "%s" "$PROMPT" > "$FAKE_CAPTURE_DIR/agy.prompt"; fi
+if [ -n "\${FAKE_SLEEP_AGY:-}" ]; then
+  sleep "$FAKE_SLEEP_AGY"
+fi
 if [ "\${FAKE_FAIL_AGY:-}" = "error" ]; then
   echo "agy internal failure" >&2
   exit 1
 fi
-echo '{"conversation_id":"conv-fake","status":"SUCCESS","response":"Agy finding ok","usage":{"total_tokens":20}}'
+printf '{"conversation_id":"conv-fake","status":"SUCCESS","response":"Agy reviewed: %s","usage":{"total_tokens":20}}\n' "$PROMPT"
 `,
-    );
+  );
 
-    writeExecutable(
-      path.join(fakeBin, 'opencode'),
-      `#!/usr/bin/env bash
+  writeExecutable(
+    path.join(fakeBin, 'opencode'),
+    `#!/usr/bin/env bash
 if [ "$1" = "session" ] && [ "$2" = "export" ]; then
   echo '{"messages":[{"type":"assistant","model":{"providerID":"fakeprov","id":"fake-oc-model","variant":"max"}}]}'
   exit 0
 fi
+PROMPT="\${!#}"
+if [ -z "$PROMPT" ]; then echo "missing prompt" >&2; exit 2; fi
+if [ -n "\${FAKE_CAPTURE_DIR:-}" ]; then printf "%s" "$PROMPT" > "$FAKE_CAPTURE_DIR/opencode.prompt"; fi
 if [ "\${FAKE_FAIL_OPENCODE:-}" = "429" ]; then
   echo '{"type":"error","error":{"message":"429 quota exceeded"}}'
   exit 1
 fi
 echo '{"type":"step_start","sessionID":"ses_fake"}'
-echo '{"type":"text","sessionID":"ses_fake","part":{"text":"OpenCode finding ok"}}'
+printf '{"type":"text","sessionID":"ses_fake","part":{"text":"OpenCode reviewed: %s"}}\n' "$PROMPT"
 echo '{"type":"step_finish","sessionID":"ses_fake","part":{"tokens":{"output":15}}}'
 `,
-    );
+  );
 
-    writeExecutable(
-      path.join(fakeBin, 'claude'),
-      `#!/usr/bin/env bash
-echo '{"is_error":false,"session_id":"cl-fake","result":"Claude finding ok","modelUsage":{"claude-fable-5-2":{"canonicalModel":"claude-fable-5-2","costUSD":0.1}}}'
+  writeExecutable(
+    path.join(fakeBin, 'claude'),
+    `#!/usr/bin/env bash
+PROMPT="\${!#}"
+if [ -z "$PROMPT" ]; then echo "missing prompt" >&2; exit 2; fi
+if [ -n "\${FAKE_CAPTURE_DIR:-}" ]; then printf "%s" "$PROMPT" > "$FAKE_CAPTURE_DIR/claude.prompt"; fi
+printf '{"is_error":false,"session_id":"cl-fake","result":"Claude reviewed: %s","modelUsage":{"claude-fable-5-2":{"canonicalModel":"claude-fable-5-2","costUSD":0.1}}}\n' "$PROMPT"
 `,
-    );
+  );
 
-    const baseEnv: NodeJS.ProcessEnv = {
-      ...process.env,
-      HOME: fakeHome,
-      PATH: `${fakeBin}:${process.env.PATH ?? ''}`,
-    };
+  const baseEnv = cleanTestEnv({
+    HOME: fakeHome,
+    PATH: `${fakeBin}:${process.env.PATH ?? ''}`,
+    FAKE_CAPTURE_DIR: captureDir,
+  });
 
-    // 1. prepare test (with cases/ doc and code+test edits)
-    fs.mkdirSync(path.join(repo, 'cases'), { recursive: true });
-    fs.writeFileSync(path.join(repo, 'cases', 'case-01.md'), '# Case 01\n');
-    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const v = 2;\n');
-    fs.writeFileSync(path.join(repo, 'tests', 'app.test.ts'), 'export const t = 2;\n');
-    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['commit', '-m', 'update'], { cwd: repo, stdio: 'ignore' });
+  // 1. prepare test (both, code, test scopes + cases/ copy)
+  fs.mkdirSync(path.join(repo, 'cases'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'cases', 'case-01.md'), '# Case 01\n');
+  fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const v = 2;\n');
+  fs.writeFileSync(path.join(repo, 'tests', 'app.test.ts'), 'export const t = 2;\n');
+  execFileSync('git', ['add', '.'], { cwd: repo, env: baseEnv, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'update'], { cwd: repo, env: baseEnv, stdio: 'ignore' });
 
-    const prep = runRunnerCli(
-      ['prepare', '--review-dir', reviewDir, '--base', 'HEAD~1', '--head', 'HEAD', '--scope', 'both', '--cwd', repo],
-      { cwd: repo, env: baseEnv },
-    );
-    assert.equal(prep.exitCode, 0, prep.stderr);
-    const prepJson = JSON.parse(prep.stdout);
-    assert.ok(prepJson.diffLines > 0);
-    assert.deepEqual(prepJson.copiedCaseDirs, ['cases']);
-    assert.ok(fs.existsSync(path.join(reviewDir, 'cases', 'cases', 'case-01.md')));
+  const prepBoth = runRunnerCli(
+    ['prepare', '--review-dir', reviewDir, '--base', 'HEAD~1', '--head', 'HEAD', '--scope', 'both', '--cwd', repo],
+    { cwd: repo, env: baseEnv },
+  );
+  assert.equal(prepBoth.exitCode, 0, prepBoth.stderr);
+  const prepJson = JSON.parse(prepBoth.stdout);
+  assert.deepEqual(prepJson.copiedCaseDirs, ['cases']);
+  assert.ok(fs.existsSync(path.join(reviewDir, 'cases', 'cases', 'case-01.md')));
+  const bothDiff = fs.readFileSync(prepJson.diffPath, 'utf8');
+  assert.match(bothDiff, /src\/app\.ts/);
+  assert.match(bothDiff, /tests\/app\.test\.ts/);
 
-    // 2. 3/3 ok (host=claude -> codex, agy, opencode)
-    const promptPath = path.join(reviewDir, 'prompt.txt');
-    fs.writeFileSync(promptPath, 'Please review input.diff');
-    const r1 = runRunnerCli(
-      ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '1', '--prompt-file', promptPath, '--cwd', repo],
-      { cwd: repo, env: baseEnv },
-    );
-    assert.equal(r1.exitCode, 0, r1.stderr);
-    const r1Json = JSON.parse(r1.stdout);
-    assert.equal(r1Json.succeededCount, 3);
-    assert.equal(r1Json.partial, false);
-    assert.equal(r1Json.sufficient, true);
-    const ocRes = r1Json.results.find((r: { agent: string }) => r.agent === 'opencode');
-    assert.equal(ocRes.model, 'fakeprov/fake-oc-model');
-    assert.equal(ocRes.effort, 'max');
+  const prepCode = runRunnerCli(
+    ['prepare', '--review-dir', reviewDir, '--base', 'HEAD~1', '--head', 'HEAD', '--scope', 'code', '--cwd', repo],
+    { cwd: repo, env: baseEnv },
+  );
+  assert.equal(prepCode.exitCode, 0, prepCode.stderr);
+  const codeDiff = fs.readFileSync(path.join(reviewDir, 'input.diff'), 'utf8');
+  assert.match(codeDiff, /src\/app\.ts/);
+  assert.doesNotMatch(codeDiff, /tests\/app\.test\.ts/);
 
-    // 3. 2/3 partial ok (codex 429, agy + opencode ok -> exit 0, partial: true)
-    const r2 = runRunnerCli(
-      ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '2', '--prompt-file', promptPath, '--cwd', repo],
-      { cwd: repo, env: { ...baseEnv, FAKE_FAIL_CODEX: '429' } },
-    );
-    assert.equal(r2.exitCode, 0, r2.stderr);
-    const r2Json = JSON.parse(r2.stdout);
-    assert.equal(r2Json.succeededCount, 2);
-    assert.equal(r2Json.partial, true);
-    assert.equal(r2Json.sufficient, true);
-    assert.equal(r2Json.results.find((r: { agent: string }) => r.agent === 'codex').status, 'rate_limited');
+  const prepTest = runRunnerCli(
+    ['prepare', '--review-dir', reviewDir, '--base', 'HEAD~1', '--head', 'HEAD', '--scope', 'test', '--cwd', repo],
+    { cwd: repo, env: baseEnv },
+  );
+  assert.equal(prepTest.exitCode, 0, prepTest.stderr);
+  const testDiff = fs.readFileSync(path.join(reviewDir, 'input.diff'), 'utf8');
+  assert.match(testDiff, /tests\/app\.test\.ts/);
+  assert.doesNotMatch(testDiff, /src\/app\.ts/);
 
-    // 4. 1/3 insufficient (codex 429 + agy error -> exit 2!)
-    const r3 = runRunnerCli(
-      ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '3', '--prompt-file', promptPath, '--cwd', repo],
-      { cwd: repo, env: { ...baseEnv, FAKE_FAIL_CODEX: '429', FAKE_FAIL_AGY: 'error' } },
-    );
-    assert.equal(r3.exitCode, 2);
-    const r3Json = JSON.parse(r3.stdout);
-    assert.equal(r3Json.succeededCount, 1);
-    assert.equal(r3Json.sufficient, false);
+  // 2. 3/3 ok (host=claude -> codex, agy, opencode) + verify delivered prompt, output files, and manifest on disk
+  const promptPath = path.join(reviewDir, 'prompt.txt');
+  fs.writeFileSync(promptPath, 'Please review input.diff');
+  const r1 = runRunnerCli(
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '1', '--prompt-file', promptPath, '--cwd', repo],
+    { cwd: repo, env: baseEnv },
+  );
+  assert.equal(r1.exitCode, 0, r1.stderr);
+  const r1Json = JSON.parse(r1.stdout);
+  assert.equal(r1Json.succeededCount, 3);
+  assert.equal(r1Json.partial, false);
+  assert.equal(r1Json.sufficient, true);
+  assert.equal(fs.readFileSync(path.join(captureDir, 'codex.prompt'), 'utf8'), 'Please review input.diff');
+  assert.equal(fs.readFileSync(path.join(captureDir, 'agy.prompt'), 'utf8'), 'Please review input.diff');
+  assert.equal(fs.readFileSync(path.join(captureDir, 'opencode.prompt'), 'utf8'), 'Please review input.diff');
+  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'blind-codex.md'), 'utf8'), 'Codex reviewed: Please review input.diff');
+  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'blind-agy.md'), 'utf8'), 'Agy reviewed: Please review input.diff');
+  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'blind-opencode.md'), 'utf8'), 'OpenCode reviewed: Please review input.diff');
+  const diskManifest = JSON.parse(fs.readFileSync(r1Json.manifestPath, 'utf8'));
+  assert.equal(diskManifest.succeededCount, 3);
+  const ocRes = diskManifest.results.find((r: { agent: string }) => r.agent === 'opencode');
+  assert.equal(ocRes.model, 'fakeprov/fake-oc-model');
+  assert.equal(ocRes.effort, 'max');
 
-    // 5. Explicit single-reviewer review: 1/1 ok -> exit 0
-    const rSingle = runRunnerCli(
-      ['review', '--reviewers', 'claude', '--review-dir', reviewDir, '--round', '4', '--prompt-file', promptPath, '--cwd', repo],
-      { cwd: repo, env: baseEnv },
-    );
-    assert.equal(rSingle.exitCode, 0, rSingle.stderr);
-    const rSingleJson = JSON.parse(rSingle.stdout);
-    assert.equal(rSingleJson.minRequiredSuccess, 1);
-    assert.equal(rSingleJson.results[0].model, 'claude-fable-5-2');
+  // 3. 2/3 partial ok (codex 429, agy + opencode ok -> exit 0, partial: true)
+  const r2 = runRunnerCli(
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '2', '--prompt-file', promptPath, '--cwd', repo],
+    { cwd: repo, env: { ...baseEnv, FAKE_FAIL_CODEX: '429' } },
+  );
+  assert.equal(r2.exitCode, 0, r2.stderr);
+  const r2Json = JSON.parse(r2.stdout);
+  assert.equal(r2Json.succeededCount, 2);
+  assert.equal(r2Json.partial, true);
+  assert.equal(r2Json.sufficient, true);
+  assert.equal(r2Json.results.find((r: { agent: string }) => r.agent === 'codex').status, 'rate_limited');
 
-    // 6. verify subcommand: valid prompts succeed; typo prompt filename rejected
-    const verifyPrompts = path.join(reviewDir, 'vprompts');
-    fs.mkdirSync(verifyPrompts, { recursive: true });
-    fs.writeFileSync(path.join(verifyPrompts, 'agy.txt'), 'Verify item #1');
-    fs.writeFileSync(path.join(verifyPrompts, 'opencode.txt'), 'Verify item #2');
-    const vOk = runRunnerCli(
-      ['verify', '--host', 'claude', '--review-dir', reviewDir, '--round', '1', '--prompts-dir', verifyPrompts, '--cwd', repo],
-      { cwd: repo, env: baseEnv },
-    );
-    assert.equal(vOk.exitCode, 0, vOk.stderr);
-    const vOkJson = JSON.parse(vOk.stdout);
-    assert.deepEqual(vOkJson.requestedReviewers, ['agy', 'opencode']);
+  // 4. 1/3 insufficient -> exit 2
+  const r3 = runRunnerCli(
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '3', '--prompt-file', promptPath, '--cwd', repo],
+    { cwd: repo, env: { ...baseEnv, FAKE_FAIL_CODEX: '429', FAKE_FAIL_AGY: 'error' } },
+  );
+  assert.equal(r3.exitCode, 2);
+  assert.equal(JSON.parse(r3.stdout).succeededCount, 1);
 
-    fs.writeFileSync(path.join(verifyPrompts, 'typo.txt'), 'oops');
-    const vBad = runRunnerCli(
-      ['verify', '--host', 'claude', '--review-dir', reviewDir, '--round', '1', '--prompts-dir', verifyPrompts, '--cwd', repo],
-      { cwd: repo, env: baseEnv },
-    );
-    assert.equal(vBad.exitCode, 1);
-    assert.match(vBad.stderr, /Unknown verify prompt file/);
+  // 5. 0/3 all failed -> exit 2
+  const rAllFail = runRunnerCli(
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '4', '--prompt-file', promptPath, '--cwd', repo],
+    { cwd: repo, env: { ...baseEnv, FAKE_FAIL_CODEX: '429', FAKE_FAIL_AGY: 'error', FAKE_FAIL_OPENCODE: '429' } },
+  );
+  assert.equal(rAllFail.exitCode, 2);
+  assert.equal(JSON.parse(rAllFail.stdout).succeededCount, 0);
 
-    // 7. Workspace mutation detection -> exit 3
-    const rMut = runRunnerCli(
-      ['review', '--reviewers', 'codex', '--review-dir', reviewDir, '--round', '5', '--prompt-file', promptPath, '--cwd', repo],
-      { cwd: repo, env: { ...baseEnv, FAKE_MUTATE_CODEX: '1' } },
-    );
-    assert.equal(rMut.exitCode, 3);
-    const rMutJson = JSON.parse(rMut.stdout);
-    assert.equal(rMutJson.workspaceMutated, true);
-    assert.deepEqual(rMutJson.mutatedFiles, ['mutated-by-codex.txt']);
-  } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
-    fs.rmSync(fakeBin, { recursive: true, force: true });
-    fs.rmSync(fakeHome, { recursive: true, force: true });
-    fs.rmSync(reviewDir, { recursive: true, force: true });
-  }
+  // 6. Explicit 2-model review with 1/2 ok (via real subprocess timeout) -> exit 2
+  const rTimeout = runRunnerCli(
+    [
+      'review',
+      '--reviewers',
+      'codex,agy',
+      '--review-dir',
+      reviewDir,
+      '--round',
+      '5',
+      '--prompt-file',
+      promptPath,
+      '--timeout-sec',
+      '1',
+      '--cwd',
+      repo,
+    ],
+    { cwd: repo, env: { ...baseEnv, FAKE_SLEEP_AGY: '10' } },
+  );
+  assert.equal(rTimeout.exitCode, 2);
+  const rTimeoutJson = JSON.parse(rTimeout.stdout);
+  assert.equal(rTimeoutJson.succeededCount, 1);
+  assert.equal(rTimeoutJson.sufficient, false);
+  const agyTimeoutRes = rTimeoutJson.results.find((r: { agent: string }) => r.agent === 'agy');
+  assert.equal(agyTimeoutRes.status, 'timeout');
+  assert.equal(agyTimeoutRes.timedOut, true);
+
+  // 7. Explicit single-reviewer: 1/1 ok -> exit 0; 0/1 failed -> exit 2
+  const rSingleOk = runRunnerCli(
+    ['review', '--reviewers', 'claude', '--review-dir', reviewDir, '--round', '6', '--prompt-file', promptPath, '--cwd', repo],
+    { cwd: repo, env: baseEnv },
+  );
+  assert.equal(rSingleOk.exitCode, 0, rSingleOk.stderr);
+  const rSingleJson = JSON.parse(rSingleOk.stdout);
+  assert.equal(rSingleJson.minRequiredSuccess, 1);
+  assert.equal(rSingleJson.results[0].model, 'claude-fable-5-2');
+  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-6', 'blind-claude.md'), 'utf8'), 'Claude reviewed: Please review input.diff');
+
+  const rSingleFail = runRunnerCli(
+    ['review', '--reviewers', 'codex', '--review-dir', reviewDir, '--round', '7', '--prompt-file', promptPath, '--cwd', repo],
+    { cwd: repo, env: { ...baseEnv, FAKE_FAIL_CODEX: '429' } },
+  );
+  assert.equal(rSingleFail.exitCode, 2);
+  assert.equal(JSON.parse(rSingleFail.stdout).succeededCount, 0);
+
+  // 8. verify subcommand: verify per-agent prompt delivery, 2/2 ok, artifacts on disk, and typo rejection
+  const verifyPrompts = path.join(reviewDir, 'vprompts');
+  fs.mkdirSync(verifyPrompts, { recursive: true });
+  fs.writeFileSync(path.join(verifyPrompts, 'agy.txt'), 'Verify item 1');
+  fs.writeFileSync(path.join(verifyPrompts, 'opencode.txt'), 'Verify item 2');
+  const vOk = runRunnerCli(
+    ['verify', '--host', 'claude', '--review-dir', reviewDir, '--round', '1', '--prompts-dir', verifyPrompts, '--cwd', repo],
+    { cwd: repo, env: baseEnv },
+  );
+  assert.equal(vOk.exitCode, 0, vOk.stderr);
+  const vOkJson = JSON.parse(vOk.stdout);
+  assert.deepEqual(vOkJson.requestedReviewers, ['agy', 'opencode']);
+  assert.equal(vOkJson.succeededCount, 2);
+  assert.equal(vOkJson.failedCount, 0);
+  assert.equal(fs.readFileSync(path.join(captureDir, 'agy.prompt'), 'utf8'), 'Verify item 1');
+  assert.equal(fs.readFileSync(path.join(captureDir, 'opencode.prompt'), 'utf8'), 'Verify item 2');
+  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'verify-agy.md'), 'utf8'), 'Agy reviewed: Verify item 1');
+  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'verify-opencode.md'), 'utf8'), 'OpenCode reviewed: Verify item 2');
+  const vDisk = JSON.parse(fs.readFileSync(vOkJson.manifestPath, 'utf8'));
+  assert.equal(vDisk.succeededCount, 2);
+
+  fs.writeFileSync(path.join(verifyPrompts, 'typo.txt'), 'oops');
+  const vBad = runRunnerCli(
+    ['verify', '--host', 'claude', '--review-dir', reviewDir, '--round', '1', '--prompts-dir', verifyPrompts, '--cwd', repo],
+    { cwd: repo, env: baseEnv },
+  );
+  assert.equal(vBad.exitCode, 1);
+  assert.match(vBad.stderr, /Unknown verify prompt file/);
+
+  // 9. Workspace mutation takes precedence over insufficient-reviewers exit code (0/1 ok + mutation -> exit 3)
+  const rMutAndFail = runRunnerCli(
+    ['review', '--reviewers', 'codex', '--review-dir', reviewDir, '--round', '8', '--prompt-file', promptPath, '--cwd', repo],
+    { cwd: repo, env: { ...baseEnv, FAKE_MUTATE_CODEX: '1', FAKE_FAIL_CODEX: '429' } },
+  );
+  assert.equal(rMutAndFail.exitCode, 3);
+  const rMutJson = JSON.parse(rMutAndFail.stdout);
+  assert.equal(rMutJson.workspaceMutated, true);
+  assert.equal(rMutJson.sufficient, false);
+  assert.deepEqual(rMutJson.mutatedFiles, ['mutated-by-codex.txt']);
 });
