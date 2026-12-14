@@ -16,8 +16,8 @@ description: "Use when code and/or tests are ready for independent multi-agent b
 3. **只读隔离铁律**：
    - Codex 使用原生 `-s read-only` 沙箱；
    - Linux 主机存在可用 `bwrap` 时，runner 自动用 `bwrap --ro-bind` 将目标仓库根目录、`.git` common dir 及 `$REVIEW_DIR` 内核级只读挂载包裹 `claude` / `agy` / `opencode`（并对 `opencode` 注入 `--standalone` 防止工具调用逃逸至宿主机后台守护进程）；
-   - 无 `bwrap` 环境（如 macOS）回退至 CLI 级只读参数并在 manifest 记录 `sandboxMode: "cli-only"`；
-   - 所有平台均由 runner 在前后对 git 仓库身份、`HEAD` 与工作区文件哈希做强快照校验（fail-closed），任何变动立即以退出码 `3` 报错中止。
+   - 无 `bwrap` 环境（如 macOS 或嵌套沙箱）下，`codex` 与 `claude` 继续以 CLI 只读约束运行，而 `agy` / `opencode` 默认 fail-closed 标记为 `unavailable` 并按最低成功数门禁处理（仅当用户明确传入 `--allow-unsafe-readonly` 时才放行）；
+   - 所有平台均由 runner 在前后对 git 仓库身份、`HEAD` 与工作区文件哈希做强快照校验（fail-closed），任何变动立即以退出码 `3` 报错中止；`prepare` 会通过 `.multi-review-session.json` 标识校验目录归属，拒绝在仓库根目录或非空外部目录执行破坏性清理。
 4. **容错底线（至少 2 个成功）**：
    - 多模型审查时，若 1 个 reviewer 遇 429 / 超时 / 异常，**本轮先用其余 2 个成功模型继续**，并在 PR 评论对应列明确标注 `⚠️ <原因>`；
    - 若成功数 `< 2`（只剩 1 个或 0 个），runner 返回退出码 `2`，**立即报错中止并汇报用户**（绝不静默降级或用内部代理顶替），除非本次明确指定了单模型审查（`--reviewers <one>`）。

@@ -8,7 +8,7 @@
 
 - **四端通用、自动防自审**：支持 `claude`、`codex`、`agy`、`opencode` 任意一方担任主控，自动排除主控并调用另外 3 个外部 Agent。
 - **尊重默认模型与 Effort**：不覆写各 CLI 自身默认配置，自动采集模型与 effort 并诚实标注来源（`runtime` 运行期确认 vs `config` 配置推断），写入 PR 评论。
-- **分层只读隔离 + 工作区强快照兜底**：Codex 使用原生 `-s read-only`；Linux 下可用 `bwrap` 时自动对 `claude` / `agy` / `opencode --standalone` 实施仓库与 `.git` 内核级只读挂载（`os-bwrap-ro`），无 `bwrap` 平台回退至 CLI 参数限制；全部采用无状态会话且产物权限为 `0700`/`0600`，前后校验仓库根、`HEAD` 与工作区文件哈希，任何改动均以退出码 `3` 中止。
+- **分层只读隔离 + 工作区强快照兜底**：Codex 使用原生 `-s read-only`；Linux 下可用 `bwrap` 时自动对 `claude` / `agy` / `opencode --standalone` 实施仓库与 `.git` 内核级只读挂载（`os-bwrap-ro`）；无 `bwrap` 环境下 `codex`/`claude` 仍以 CLI 只读参数运行，`agy`/`opencode` 默认 fail-closed 拒跑（需显式 `--allow-unsafe-readonly` 才放行）。全部采用无状态会话且产物权限收紧为 `0700`/`0600`，前后校验仓库根、`HEAD` 与工作区文件哈希，任何改动均以退出码 `3` 中止。
 - **清晰容错底线**：多模型审查下允许单模型 429/超时时用其余 2 个继续（在 PR 评论标注缺席状态），但至少需要 2 个模型成功；仅剩 1 个成功时报错中止（显式指定单模型审查除外）。
 - **每轮联合审（`scope=both`）+ 可选单侧审**：默认同轮审查源码与测试（报告分 Test / Code 两区），保留 `--scope test` / `--scope code` 满足纯 TDD 场景。
 - **去偏见交叉核实**：将每个 reviewer 首轮漏报的 Critical / Important 打包成脱敏、中立的核实清单并发追问 1 次，查明漏检确认 vs 源码反证，供主控终裁。
