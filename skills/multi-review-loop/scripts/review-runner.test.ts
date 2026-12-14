@@ -598,6 +598,17 @@ test('JSONL parsers enforce terminal completion events and reject progress-only 
   assert.equal(ocTwo.status, 'ok');
   assert.equal(ocTwo.text, 'Final report');
 
+  // If a subsequent step_start begins after a prior stop and never finishes, reject instead of reusing prior report
+  const interruptedNextStep = [
+    completeTwoStep,
+    JSON.stringify({ type: 'step_start', sessionID: 's1' }),
+    JSON.stringify({ type: 'text', sessionID: 's1', part: { text: 'Partial follow-up...' } }),
+  ].join('\n');
+  assert.equal(
+    parseOpencodeOutput({ stdout: interruptedNextStep, stderr: '', exitCode: 0, timedOut: false, config: ocCfg }).status,
+    'error',
+  );
+
   // Codex without -o final file MUST see turn.completed
   const cxCfg = { agent: 'codex' as const, configuredModel: 'gpt-test', effort: 'xhigh', source: '' };
   const cxIncomplete = [
@@ -1129,6 +1140,17 @@ echo '{"is_error":false,"session_id":"cl-fake","result":"Claude finding ok","mod
   );
   assert.equal(prepRepoRoot.exitCode, 1);
   assert.match(prepRepoRoot.stderr, /repository root/);
+
+  const badMarkerDir = makeTempDir(t, 'mrl-badmarker-');
+  fs.writeFileSync(path.join(badMarkerDir, '.multi-review-session.json'), '{broken json');
+  fs.mkdirSync(path.join(badMarkerDir, 'cases'));
+  fs.writeFileSync(path.join(badMarkerDir, 'cases', 'keep.md'), 'keep');
+  const prepBadMarker = runRunnerCli(
+    ['prepare', '--review-dir', badMarkerDir, '--base', 'HEAD~1', '--head', 'HEAD', '--cwd', repo],
+    { cwd: repo, env: baseEnv },
+  );
+  assert.equal(prepBadMarker.exitCode, 1);
+  assert.ok(fs.existsSync(path.join(badMarkerDir, 'cases', 'keep.md')));
 
   const extDir = makeTempDir(t, 'mrl-ext-');
   fs.writeFileSync(path.join(extDir, 'keep.txt'), 'safe');

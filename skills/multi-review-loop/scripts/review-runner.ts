@@ -840,6 +840,9 @@ export function parseOpencodeOutput(params: {
       }
       if (evt.type === 'step_start') {
         currentStepTexts = [];
+        lastFinishedStepTexts = [];
+        sawStepFinish = false;
+        lastStepFinishReason = null;
       } else if (evt.type === 'text' && evt.part && typeof evt.part === 'object') {
         const part = evt.part as Record<string, unknown>;
         if (typeof part.text === 'string') {
@@ -1798,6 +1801,9 @@ async function readTruncatedStreamSummary(params: {
         if (agent === 'opencode') {
           if (evt.type === 'step_start') {
             currentStepHasText = false;
+            lastFinishedStepHasText = false;
+            sawStepFinish = false;
+            lastStepFinishReason = null;
             keep = true;
           } else if (evt.type === 'text') {
             const part = evt.part;
