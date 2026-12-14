@@ -10,6 +10,7 @@ Claude Code 配置库：集中维护 skills、config（settings）、MCP/plugin�
 |-------|------|------|
 | [codex-review-loop](skills/codex-review-loop/) | 外部 Codex CLI 审查关卡：只读沙箱审查 + 严格修改边界 + 循环修复验证，herdr 交互式 pane / codex exec 双模式 | "codex review"、"外部审查" |
 | [hfork](skills/hfork/) | 在新 herdr tab 中以独立前台进程分叉当前会话，Claude Code / Codex / AGY 通用：自动识别宿主与会话 ID，setsid 后台等源 pane 进入 idle 后再开 tab，避免分叉读到未闭合的对话记录；不依赖 hook | "/hfork"、"$hfork"、"herdr fork" |
+| [multi-review-loop](skills/multi-review-loop/) | 跨模型多 Agent 独立盲审与修复闭环（Claude / Codex / AGY / OpenCode 通用）：按主控自动选另外 3 个外部 Agent 并发只读盲审 + 去偏见漏报核实 + 全员复审 + 一次性 PR 分轮明细评论 | "multi review"、"多模型 review"、"会审" |
 | [remote-desktop-setup](skills/remote-desktop-setup/) | headless Linux 主机一键装远程桌面：XFCE + Xorg dummy 虚拟显示器 + RustDesk 服务 + Chrome + 中日韩字体，内置 lightdm 不拉起 Xorg、锁屏黑屏、pkill 误杀 SSH 等坑的规避，幂等可重跑 | "给 X 装远程桌面"、"配置 RustDesk"、"/remote-desktop-setup &lt;host&gt;" |
 | [repo-memory](skills/repo-memory/) | GitHub issue 作为项目云 memory：遗留 bug / 未开发 feature 迁移成结构化 issue，多机多 harness 共享读写，PR 以 `Fixes #N` 闭环 | "/repo-memory init"、"/repo-memory migrate"、"迁移 memory 到 issue"、"看 backlog" |
 | [security-audit](skills/security-audit/) | 第三方代码安全审计：后门 / 窃钥 / 供应链攻击六阶段扫描，L1 源码 → L2 依赖 → L3 深审 | "audit this repo"、"is this safe"、"/security-audit <repo-url>" |
@@ -39,7 +40,7 @@ node scripts/sync-config.mjs --apply
 ln -s "$PWD/skills/security-audit" ~/.claude/skills/security-audit
 ```
 
-`install.sh` 软链 `skills/`（原创部分）；`third-party/` 中的外部 skill 需手动逐个软链，属显式启用。SKILL.md 是 Claude/Codex 共用格式，双平台名单内的 skill（hfork、repo-memory、security-audit）会同步软链到 `~/.codex/skills/`（仅当本机装有 Codex）；codex-review-loop 语义是「Claude 调 Codex 外审」，只装 Claude 侧。
+`install.sh` 软链 `skills/`（原创部分）；`third-party/` 中的外部 skill 需手动逐个软链，属显式启用。SKILL.md 是 Claude/Codex 共用格式，双平台名单内的 skill（hfork、multi-review-loop、repo-memory、security-audit）会同步软链到 `~/.codex/skills/`（仅当本机装有 Codex）；codex-review-loop 语义是「Claude 调 Codex 外审」，只装 Claude 侧。
 
 ## third-party 收录规范
 
