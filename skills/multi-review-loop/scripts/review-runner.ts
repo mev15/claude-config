@@ -13,10 +13,11 @@
  */
 
 import crypto from 'node:crypto';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcessByStdio } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -788,6 +789,10 @@ export function extractOpencodeModelFromExport(exported: unknown): { model: stri
   return { model: null, effort: null };
 }
 
+export function isTerminalOpencodeFinishReason(reason: string | null): boolean {
+  return reason === 'stop' || reason === 'end_turn';
+}
+
 export function parseOpencodeOutput(params: {
   stdout: string;
   stderr: string;
@@ -861,15 +866,14 @@ export function parseOpencodeOutput(params: {
     }
   }
 
-  // Only treat text from the final completed step as the final review report, and reject
-  // non-terminal finish reasons (e.g. tool-calls, length/max_tokens truncation, error/cancelled).
-  const isTerminalReason =
-    lastStepFinishReason === null || lastStepFinishReason === 'stop' || lastStepFinishReason === 'end_turn';
+  // Only treat text from the final completed step as the final review report, and require an
+  // explicit terminal finish reason (reject missing/null/non-string, tool-calls, length, etc.).
+  const isTerminalReason = isTerminalOpencodeFinishReason(lastStepFinishReason);
   const incompleteReason =
     !sawStepFinish
       ? 'Incomplete OpenCode JSONL stream (missing step_finish event)'
       : !isTerminalReason
-        ? `Incomplete OpenCode JSONL stream (non-terminal step_finish reason=${lastStepFinishReason})`
+        ? `Incomplete OpenCode JSONL stream (non-terminal step_finish reason=${lastStepFinishReason ?? 'missing'})`
         : null;
   const text = sawStepFinish && isTerminalReason ? lastFinishedStepTexts.join('') : '';
 
@@ -1494,7 +1498,7 @@ async function runProcess(params: {
     });
 
   return new Promise((resolve) => {
-    let child: ReturnType<typeof spawn>;
+    let child: ChildProcessByStdio<null, Readable, Readable>;
     try {
       child = spawn(spec.command, spec.args, {
         cwd,
@@ -1866,8 +1870,7 @@ async function readTruncatedStreamSummary(params: {
       }
       if (!sawErrorEvent) {
         if (agent === 'opencode') {
-          const isTerminalReason =
-            lastStepFinishReason === null || lastStepFinishReason === 'stop' || lastStepFinishReason === 'end_turn';
+          const isTerminalReason = isTerminalOpencodeFinishReason(lastStepFinishReason);
           if (!sawStepFinish || !isTerminalReason || !lastFinishedStepHasText) {
             return {
               ok: false,
@@ -2230,9 +2233,15 @@ export function buildGitDiffArgs(options: {
   const args = ['diff', ...range, '--'];
 
   if (scope === 'code') {
-    args.push('.', ':!tests/', ':!**/*.test.*', ':!**/*.spec.*', ':!**/__tests__/**');
+    args.push(
+      '.',
+      ':(exclude,glob)tests/**',
+      ':(exclude,glob)**/*.test.*',
+      ':(exclude,glob)**/*.spec.*',
+      ':(exclude,glob)**/__tests__/**',
+    );
   } else if (scope === 'test') {
-    args.push('tests/**', '**/*.test.*', '**/*.spec.*', '**/__tests__/**');
+    args.push(':(glob)tests/**', ':(glob)**/*.test.*', ':(glob)**/*.spec.*', ':(glob)**/__tests__/**');
   } else {
     args.push('.');
   }

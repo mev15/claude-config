@@ -13,6 +13,8 @@ import {
   detectAgentConfig,
   diffGitSnapshots,
   extractOpencodeModelFromExport,
+  isBwrapUsable,
+  isTerminalOpencodeFinishReason,
   parseAgyModelAndEffort,
   parseAgyOutput,
   parseAgentList,
@@ -24,6 +26,7 @@ import {
   resolveClaudeEffort,
   sanitizePromptArg,
   selectReviewers,
+  wrapWithOsReadOnlySandbox,
 } from './review-runner.ts';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -497,7 +500,7 @@ test('parseAgyOutput and parseOpencodeOutput parse success, runtime model, 429, 
     JSON.stringify({ type: 'step_start', sessionID: 'ses_abc' }),
     JSON.stringify({ type: 'text', sessionID: 'ses_abc', part: { text: 'Part 1\n' } }),
     JSON.stringify({ type: 'text', sessionID: 'ses_abc', part: { text: 'Part 2' } }),
-    JSON.stringify({ type: 'step_finish', sessionID: 'ses_abc', part: { tokens: { output: 99 } } }),
+    JSON.stringify({ type: 'step_finish', sessionID: 'ses_abc', part: { reason: 'stop', tokens: { output: 99 } } }),
   ].join('\n');
   const exported = {
     messages: [
@@ -546,26 +549,189 @@ test('parseAgyOutput and parseOpencodeOutput parse success, runtime model, 429, 
   assert.equal(classifyError({ exitCode: null, timedOut: true, stdout: '', stderr: '' }), 'timeout');
 });
 
-test('buildGitDiffArgs builds expected filters for both, code, and test scopes', () => {
+test('JSONL parsers enforce terminal completion events and reject progress-only or non-terminal runs', () => {
+  assert.equal(isTerminalOpencodeFinishReason('stop'), true);
+  assert.equal(isTerminalOpencodeFinishReason('end_turn'), true);
+  assert.equal(isTerminalOpencodeFinishReason(null), false);
+  assert.equal(isTerminalOpencodeFinishReason('tool-calls'), false);
+  assert.equal(isTerminalOpencodeFinishReason('length'), false);
+
+  const ocCfg = { agent: 'opencode' as const, configuredModel: null, effort: null, source: '' };
+  const progressStep = [
+    JSON.stringify({ type: 'step_start', sessionID: 's1' }),
+    JSON.stringify({ type: 'text', sessionID: 's1', part: { text: 'Checking diff...' } }),
+  ];
+
+  // Missing reason, null reason, non-string reason, tool-calls, length, and empty final stop must ALL fail
+  for (const finishPart of [
+    {},
+    { reason: null },
+    { reason: 124 },
+    { reason: 'tool-calls' },
+    { reason: 'length' },
+  ]) {
+    const stdout = [...progressStep, JSON.stringify({ type: 'step_finish', sessionID: 's1', part: finishPart })].join('\n');
+    assert.equal(
+      parseOpencodeOutput({ stdout, stderr: '', exitCode: 0, timedOut: false, config: ocCfg }).status,
+      'error',
+      `expected error for finish part ${JSON.stringify(finishPart)}`,
+    );
+  }
+
+  const emptyFinalStop = [
+    ...progressStep,
+    JSON.stringify({ type: 'step_finish', sessionID: 's1', part: { reason: 'tool-calls' } }),
+    JSON.stringify({ type: 'step_start', sessionID: 's1' }),
+    JSON.stringify({ type: 'step_finish', sessionID: 's1', part: { reason: 'stop' } }),
+  ].join('\n');
+  assert.equal(parseOpencodeOutput({ stdout: emptyFinalStop, stderr: '', exitCode: 0, timedOut: false, config: ocCfg }).status, 'error');
+
+  // Two-step complete output returns ONLY the final step text, excluding earlier tool-calls progress text
+  const completeTwoStep = [
+    ...progressStep,
+    JSON.stringify({ type: 'step_finish', sessionID: 's1', part: { reason: 'tool-calls' } }),
+    JSON.stringify({ type: 'step_start', sessionID: 's1' }),
+    JSON.stringify({ type: 'text', sessionID: 's1', part: { text: 'Final report' } }),
+    JSON.stringify({ type: 'step_finish', sessionID: 's1', part: { reason: 'end_turn' } }),
+  ].join('\n');
+  const ocTwo = parseOpencodeOutput({ stdout: completeTwoStep, stderr: '', exitCode: 0, timedOut: false, config: ocCfg });
+  assert.equal(ocTwo.status, 'ok');
+  assert.equal(ocTwo.text, 'Final report');
+
+  // Codex without -o final file MUST see turn.completed
+  const cxCfg = { agent: 'codex' as const, configuredModel: 'gpt-test', effort: 'xhigh', source: '' };
+  const cxIncomplete = [
+    JSON.stringify({ type: 'thread.started', thread_id: 'th-inc' }),
+    JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Inspecting diff...' } }),
+  ].join('\n');
+  assert.equal(
+    parseCodexOutput({ stdout: cxIncomplete, stderr: '', exitCode: 0, timedOut: false, lastMessageText: '', config: cxCfg }).status,
+    'error',
+  );
+
+  // Numeric Claude api_error_status: 429 and stdout-only HTTP 429 across all 4 parsers + benign app.ts:429
+  assert.equal(
+    parseClaudeOutput({
+      stdout: JSON.stringify({ is_error: true, api_error_status: 429, result: 'Request failed' }),
+      stderr: '',
+      exitCode: 1,
+      timedOut: false,
+    }).status,
+    'rate_limited',
+  );
+  assert.equal(parseClaudeOutput({ stdout: 'HTTP 429 Too Many Requests', stderr: '', exitCode: 1, timedOut: false }).status, 'rate_limited');
+  assert.equal(parseCodexOutput({ stdout: 'HTTP 429 Too Many Requests', stderr: '', exitCode: 1, timedOut: false, lastMessageText: '', config: cxCfg }).status, 'rate_limited');
+  assert.equal(parseAgyOutput({ stdout: 'HTTP 429 Too Many Requests', stderr: '', exitCode: 1, timedOut: false, config: { ...cxCfg, agent: 'agy' } }).status, 'rate_limited');
+  assert.equal(parseOpencodeOutput({ stdout: 'HTTP 429 Too Many Requests', stderr: '', exitCode: 1, timedOut: false, config: ocCfg }).status, 'rate_limited');
+  assert.equal(
+    parseOpencodeOutput({
+      stdout: `${JSON.stringify({ type: 'text', part: { text: 'see app.ts:429' } })}\n${JSON.stringify({ type: 'error', error: { message: 'Authentication failed' } })}`,
+      stderr: '',
+      exitCode: 1,
+      timedOut: false,
+      config: ocCfg,
+    }).status,
+    'error',
+  );
+});
+
+test('wrapWithOsReadOnlySandbox handles bwrap available, non-bwrap fail-closed, and --allow-unsafe-readonly', () => {
+  const snap = {
+    isGitRepo: true,
+    repoRoot: '/tmp/repo',
+    gitCommonDir: '/tmp/common.git',
+    headSha: 'abc123',
+    error: null,
+    entries: new Map<string, string>(),
+  };
+
+  // bwrap available -> os-bwrap-ro for claude/agy/opencode (with --standalone), codex stays native
+  const ocWrapped = wrapWithOsReadOnlySandbox({
+    spec: { agent: 'opencode', command: 'opencode', args: ['run', '--agent', 'plan', 'prompt'] },
+    snapshot: snap,
+    reviewDir: '/tmp/rev',
+    cwd: '/tmp/repo',
+    bwrapAvailable: true,
+  });
+  assert.equal(ocWrapped.sandboxMode, 'os-bwrap-ro');
+  assert.equal(ocWrapped.blockedReason, null);
+  assert.equal(ocWrapped.spec.command, 'bwrap');
+  assert.ok(ocWrapped.spec.args.includes('--standalone'));
+  assert.ok(ocWrapped.spec.args.includes('/tmp/repo'));
+  assert.ok(ocWrapped.spec.args.includes('/tmp/common.git'));
+
+  const cxWrapped = wrapWithOsReadOnlySandbox({
+    spec: { agent: 'codex', command: 'codex', args: ['exec'] },
+    snapshot: snap,
+    reviewDir: '/tmp/rev',
+    cwd: '/tmp/repo',
+    bwrapAvailable: false,
+  });
+  assert.equal(cxWrapped.sandboxMode, 'codex-ro-sandbox');
+  assert.equal(cxWrapped.blockedReason, null);
+
+  // bwrap unavailable -> claude allowed (cli-only), agy & opencode fail closed unless allowUnsafeReadonly
+  assert.equal(
+    wrapWithOsReadOnlySandbox({
+      spec: { agent: 'claude', command: 'claude', args: ['-p'] },
+      snapshot: snap,
+      reviewDir: '/tmp/rev',
+      cwd: '/tmp/repo',
+      bwrapAvailable: false,
+    }).sandboxMode,
+    'cli-only',
+  );
+  const agyBlocked = wrapWithOsReadOnlySandbox({
+    spec: { agent: 'agy', command: 'agy', args: ['-p', 'x'] },
+    snapshot: snap,
+    reviewDir: '/tmp/rev',
+    cwd: '/tmp/repo',
+    bwrapAvailable: false,
+  });
+  assert.equal(agyBlocked.sandboxMode, 'unavailable');
+  assert.match(agyBlocked.blockedReason ?? '', /--allow-unsafe-readonly/);
+
+  const ocBlocked = wrapWithOsReadOnlySandbox({
+    spec: { agent: 'opencode', command: 'opencode', args: ['run', 'x'] },
+    snapshot: snap,
+    reviewDir: '/tmp/rev',
+    cwd: '/tmp/repo',
+    bwrapAvailable: false,
+  });
+  assert.equal(ocBlocked.sandboxMode, 'unavailable');
+
+  const agyOverride = wrapWithOsReadOnlySandbox({
+    spec: { agent: 'agy', command: 'agy', args: ['-p', 'x'] },
+    snapshot: snap,
+    reviewDir: '/tmp/rev',
+    cwd: '/tmp/repo',
+    bwrapAvailable: false,
+    allowUnsafeReadonly: true,
+  });
+  assert.equal(agyOverride.sandboxMode, 'cli-only');
+  assert.equal(agyOverride.blockedReason, null);
+});
+
+test('buildGitDiffArgs builds expected :(glob) filters for both, code, and test scopes', () => {
   assert.deepEqual(buildGitDiffArgs({ base: 'main', head: 'HEAD', scope: 'both' }), ['diff', 'main..HEAD', '--', '.']);
   assert.deepEqual(buildGitDiffArgs({ base: 'main', includeWorkingTree: true, scope: 'code' }), [
     'diff',
     'main',
     '--',
     '.',
-    ':!tests/',
-    ':!**/*.test.*',
-    ':!**/*.spec.*',
-    ':!**/__tests__/**',
+    ':(exclude,glob)tests/**',
+    ':(exclude,glob)**/*.test.*',
+    ':(exclude,glob)**/*.spec.*',
+    ':(exclude,glob)**/__tests__/**',
   ]);
   assert.deepEqual(buildGitDiffArgs({ base: 'main', head: 'HEAD', scope: 'test' }), [
     'diff',
     'main..HEAD',
     '--',
-    'tests/**',
-    '**/*.test.*',
-    '**/*.spec.*',
-    '**/__tests__/**',
+    ':(glob)tests/**',
+    ':(glob)**/*.test.*',
+    ':(glob)**/*.spec.*',
+    ':(glob)**/__tests__/**',
   ]);
 });
 
@@ -694,7 +860,7 @@ if [ "\${FAKE_FAIL_OPENCODE:-}" = "429" ]; then
 fi
 echo '{"type":"step_start","sessionID":"ses_fake"}'
 echo '{"type":"text","sessionID":"ses_fake","part":{"text":"OpenCode finding ok"}}'
-echo '{"type":"step_finish","sessionID":"ses_fake","part":{"tokens":{"output":15}}}'
+echo '{"type":"step_finish","sessionID":"ses_fake","part":{"reason":"stop","tokens":{"output":15}}}'
 `,
   );
 
@@ -714,11 +880,12 @@ echo '{"is_error":false,"session_id":"cl-fake","result":"Claude finding ok","mod
     FAKE_CAPTURE_DIR: captureDir,
   });
 
-  // 1. prepare test (both, code, test scopes + cases/ copy)
+  // 1. prepare test (both, code, test scopes incl. root-level test file + cases/ copy)
   fs.mkdirSync(path.join(repo, 'cases'), { recursive: true });
   fs.writeFileSync(path.join(repo, 'cases', 'case-01.md'), '# Case 01\n');
   fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const v = 2;\n');
   fs.writeFileSync(path.join(repo, 'tests', 'app.test.ts'), 'export const t = 2;\n');
+  fs.writeFileSync(path.join(repo, 'root.test.ts'), 'export const r = 1;\n');
   execFileSync('git', ['add', '.'], { cwd: repo, env: baseEnv, stdio: 'ignore' });
   execFileSync('git', ['commit', '-m', 'update'], { cwd: repo, env: baseEnv, stdio: 'ignore' });
 
@@ -733,6 +900,7 @@ echo '{"is_error":false,"session_id":"cl-fake","result":"Claude finding ok","mod
   const bothDiff = fs.readFileSync(prepJson.diffPath, 'utf8');
   assert.match(bothDiff, /src\/app\.ts/);
   assert.match(bothDiff, /tests\/app\.test\.ts/);
+  assert.match(bothDiff, /root\.test\.ts/);
 
   const prepCode = runRunnerCli(
     ['prepare', '--review-dir', reviewDir, '--base', 'HEAD~1', '--head', 'HEAD', '--scope', 'code', '--cwd', repo],
@@ -742,6 +910,7 @@ echo '{"is_error":false,"session_id":"cl-fake","result":"Claude finding ok","mod
   const codeDiff = fs.readFileSync(path.join(reviewDir, 'input.diff'), 'utf8');
   assert.match(codeDiff, /src\/app\.ts/);
   assert.doesNotMatch(codeDiff, /tests\/app\.test\.ts/);
+  assert.doesNotMatch(codeDiff, /root\.test\.ts/);
 
   const prepTest = runRunnerCli(
     ['prepare', '--review-dir', reviewDir, '--base', 'HEAD~1', '--head', 'HEAD', '--scope', 'test', '--cwd', repo],
@@ -750,14 +919,19 @@ echo '{"is_error":false,"session_id":"cl-fake","result":"Claude finding ok","mod
   assert.equal(prepTest.exitCode, 0, prepTest.stderr);
   const testDiff = fs.readFileSync(path.join(reviewDir, 'input.diff'), 'utf8');
   assert.match(testDiff, /tests\/app\.test\.ts/);
+  assert.match(testDiff, /root\.test\.ts/);
   assert.doesNotMatch(testDiff, /src\/app\.ts/);
+
+  // On environments without usable bwrap (e.g. macOS or nested containers), pass --allow-unsafe-readonly
+  // for the multi-agent baseline cases, and explicitly test non-bwrap fail-closed behavior separately below.
+  const sandboxFallbackArgs = isBwrapUsable() ? [] : ['--allow-unsafe-readonly'];
 
   // 2. 3/3 ok (host=claude -> codex, agy, opencode) with realistic multi-line quoted prompt
   const promptText = 'Please review "input.diff"\nCheck edge cases in line 2.';
   const promptPath = path.join(reviewDir, 'prompt.txt');
   fs.writeFileSync(promptPath, promptText);
   const r1 = runRunnerCli(
-    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '1', '--prompt-file', promptPath, '--cwd', repo],
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '1', '--prompt-file', promptPath, '--cwd', repo, ...sandboxFallbackArgs],
     { cwd: repo, env: baseEnv },
   );
   assert.equal(r1.exitCode, 0, r1.stderr);
@@ -779,7 +953,7 @@ echo '{"is_error":false,"session_id":"cl-fake","result":"Claude finding ok","mod
 
   // 3. 2/3 partial ok (codex 429, agy + opencode ok -> exit 0, partial: true)
   const r2 = runRunnerCli(
-    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '2', '--prompt-file', promptPath, '--cwd', repo],
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '2', '--prompt-file', promptPath, '--cwd', repo, ...sandboxFallbackArgs],
     { cwd: repo, env: { ...baseEnv, FAKE_FAIL_CODEX: '429' } },
   );
   assert.equal(r2.exitCode, 0, r2.stderr);
@@ -791,7 +965,7 @@ echo '{"is_error":false,"session_id":"cl-fake","result":"Claude finding ok","mod
 
   // 4. 1/3 insufficient -> exit 2
   const r3 = runRunnerCli(
-    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '3', '--prompt-file', promptPath, '--cwd', repo],
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '3', '--prompt-file', promptPath, '--cwd', repo, ...sandboxFallbackArgs],
     { cwd: repo, env: { ...baseEnv, FAKE_FAIL_CODEX: '429', FAKE_FAIL_AGY: 'error' } },
   );
   assert.equal(r3.exitCode, 2);
@@ -799,7 +973,7 @@ echo '{"is_error":false,"session_id":"cl-fake","result":"Claude finding ok","mod
 
   // 5. 0/3 all failed -> exit 2
   const rAllFail = runRunnerCli(
-    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '4', '--prompt-file', promptPath, '--cwd', repo],
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '4', '--prompt-file', promptPath, '--cwd', repo, ...sandboxFallbackArgs],
     { cwd: repo, env: { ...baseEnv, FAKE_FAIL_CODEX: '429', FAKE_FAIL_AGY: 'error', FAKE_FAIL_OPENCODE: '429' } },
   );
   assert.equal(rAllFail.exitCode, 2);
@@ -821,6 +995,7 @@ echo '{"is_error":false,"session_id":"cl-fake","result":"Claude finding ok","mod
       '1',
       '--cwd',
       repo,
+      ...sandboxFallbackArgs,
     ],
     { cwd: repo, env: { ...baseEnv, FAKE_SLEEP_AGY: '10' } },
   );
@@ -859,7 +1034,7 @@ echo '{"is_error":false,"session_id":"cl-fake","result":"Claude finding ok","mod
   fs.writeFileSync(path.join(verifyPrompts, 'agy.txt'), verifyPromptAgy);
   fs.writeFileSync(path.join(verifyPrompts, 'opencode.txt'), verifyPromptOc);
   const vOk = runRunnerCli(
-    ['verify', '--host', 'claude', '--review-dir', reviewDir, '--round', '1', '--prompts-dir', verifyPrompts, '--cwd', repo],
+    ['verify', '--host', 'claude', '--review-dir', reviewDir, '--round', '1', '--prompts-dir', verifyPrompts, '--cwd', repo, ...sandboxFallbackArgs],
     { cwd: repo, env: baseEnv },
   );
   assert.equal(vOk.exitCode, 0, vOk.stderr);
@@ -904,4 +1079,77 @@ echo '{"is_error":false,"session_id":"cl-fake","result":"Claude finding ok","mod
   assert.equal(rMutJson.workspaceMutated, true);
   assert.equal(rMutJson.sufficient, false);
   assert.deepEqual(rMutJson.mutatedFiles, ['mutated-by-codex.txt']);
+  fs.rmSync(path.join(repo, 'mutated-by-codex.txt'), { force: true });
+
+  // 10. Non-bwrap fail-closed vs --allow-unsafe-readonly (via failing bwrap shim on PATH)
+  const noBwrapBin = makeTempDir(t, 'mrl-nobwrap-');
+  writeExecutable(path.join(noBwrapBin, 'bwrap'), '#!/usr/bin/env bash\nexit 1\n');
+  const noBwrapEnv = { ...baseEnv, PATH: `${noBwrapBin}:${baseEnv.PATH ?? ''}` };
+
+  const rNoBwrapBlocked = runRunnerCli(
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '10', '--prompt-file', promptPath, '--cwd', repo],
+    { cwd: repo, env: noBwrapEnv },
+  );
+  assert.equal(rNoBwrapBlocked.exitCode, 2);
+  const rNoBwrapJson = JSON.parse(rNoBwrapBlocked.stdout);
+  assert.equal(rNoBwrapJson.osReadOnlySandbox, false);
+  assert.equal(rNoBwrapJson.succeededCount, 1); // only codex succeeded; agy & opencode marked unavailable
+  assert.equal(rNoBwrapJson.results.find((r: { agent: string }) => r.agent === 'agy').sandboxMode, 'unavailable');
+  assert.equal(rNoBwrapJson.results.find((r: { agent: string }) => r.agent === 'opencode').sandboxMode, 'unavailable');
+
+  const rNoBwrapOverride = runRunnerCli(
+    ['review', '--host', 'claude', '--allow-unsafe-readonly', '--review-dir', reviewDir, '--round', '11', '--prompt-file', promptPath, '--cwd', repo],
+    { cwd: repo, env: noBwrapEnv },
+  );
+  assert.equal(rNoBwrapOverride.exitCode, 0, rNoBwrapOverride.stderr);
+  assert.equal(JSON.parse(rNoBwrapOverride.stdout).succeededCount, 3);
+
+  // 11. Strict boolean CLI flags & symlinked runner entrypoint
+  const badBool = runRunnerCli(
+    ['detect', '--host', 'claude', '--reviewers', 'claude', '--allow-self=false'],
+    { cwd: repo, env: baseEnv },
+  );
+  assert.equal(badBool.exitCode, 1);
+  assert.match(badBool.stderr, /Refusing self-review/);
+
+  const symContainer = makeTempDir(t, 'mrl-sym-');
+  const symLink = path.join(symContainer, 'linked-skill');
+  fs.symlinkSync(path.resolve(SCRIPT_DIR, '..'), symLink);
+  const symOut = execFileSync(
+    process.execPath,
+    ['--experimental-strip-types', '--no-warnings', path.join(symLink, 'scripts', 'review-runner.ts'), '--help'],
+    { cwd: repo, env: baseEnv, encoding: 'utf8' },
+  );
+  assert.match(symOut, /Commands:/);
+
+  // 12. Security guards: repoRoot reviewDir, invalid marker, symlinked round-1, and E2BIG isolation
+  const prepRepoRoot = runRunnerCli(
+    ['prepare', '--review-dir', repo, '--base', 'HEAD~1', '--head', 'HEAD', '--cwd', repo],
+    { cwd: repo, env: baseEnv },
+  );
+  assert.equal(prepRepoRoot.exitCode, 1);
+  assert.match(prepRepoRoot.stderr, /repository root/);
+
+  const extDir = makeTempDir(t, 'mrl-ext-');
+  fs.writeFileSync(path.join(extDir, 'keep.txt'), 'safe');
+  fs.symlinkSync(extDir, path.join(reviewDir, 'round-12'));
+  const rSymRound = runRunnerCli(
+    ['review', '--reviewers', 'codex', '--review-dir', reviewDir, '--round', '12', '--prompt-file', promptPath, '--cwd', repo],
+    { cwd: repo, env: baseEnv },
+  );
+  assert.equal(rSymRound.exitCode, 1);
+  assert.match(rSymRound.stderr, /symlinked path/);
+  assert.deepEqual(fs.readdirSync(extDir), ['keep.txt']);
+
+  const hugePrompt = path.join(reviewDir, 'huge.txt');
+  fs.writeFileSync(hugePrompt, 'A'.repeat(200000));
+  const rE2big = runRunnerCli(
+    ['review', '--reviewers', 'codex', '--review-dir', reviewDir, '--round', '13', '--prompt-file', hugePrompt, '--cwd', repo],
+    { cwd: repo, env: baseEnv },
+  );
+  assert.equal(rE2big.exitCode, 2);
+  const rE2bigJson = JSON.parse(rE2big.stdout);
+  assert.equal(rE2bigJson.workspaceMutated, false);
+  assert.equal(rE2bigJson.results[0].status, 'error');
+  assert.match(rE2bigJson.results[0].error, /E2BIG/i);
 });
