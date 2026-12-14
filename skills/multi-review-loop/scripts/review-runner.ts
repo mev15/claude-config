@@ -43,11 +43,16 @@ export interface InvocationSpec {
   outputFile?: string;
 }
 
+export type MetadataSource = 'runtime' | 'config' | 'unknown';
+export type SandboxMode = 'os-bwrap-ro' | 'codex-ro-sandbox' | 'cli-only';
+
 export interface ParsedAgentResult {
   status: ReviewerStatus;
   text: string;
   runtimeModel: string | null;
   runtimeEffort: string | null;
+  modelSource?: MetadataSource;
+  effortSource?: MetadataSource;
   sessionId: string | null;
   error: string | null;
   usage: Record<string, unknown> | null;
@@ -59,7 +64,10 @@ export interface ReviewerRunRecord {
   configuredModel: string | null;
   runtimeModel: string | null;
   model: string;
+  modelSource: MetadataSource;
   effort: string;
+  effortSource: MetadataSource;
+  sandboxMode: SandboxMode;
   durationMs: number;
   exitCode: number | null;
   timedOut: boolean;
@@ -81,6 +89,7 @@ export interface RunManifest {
   failedCount: number;
   partial: boolean;
   sufficient: boolean;
+  osReadOnlySandbox: boolean;
   workspaceMutated: boolean;
   mutatedFiles: string[];
   startedAt: string;
@@ -91,11 +100,17 @@ export interface RunManifest {
 
 export interface GitWorkspaceSnapshot {
   isGitRepo: boolean;
+  repoRoot: string | null;
+  gitCommonDir: string | null;
+  headSha: string | null;
+  error: string | null;
   entries: Map<string, string>;
 }
 
 const DEFAULT_TIMEOUT_SEC = 600;
 const KILL_GRACE_MS = 5000;
+const MAX_MEMORY_CAPTURE_BYTES = 16 * 1024 * 1024;
+const PROCESS_POLL_MS = 50;
 
 export function isAgentKind(value: string): value is AgentKind {
   return (ALL_AGENTS as readonly string[]).includes(value);
@@ -412,8 +427,17 @@ export function classifyError(params: {
   parsedError?: string | null;
 }): ReviewerStatus {
   if (params.timedOut) return 'timeout';
-  const combined = `${params.parsedError ?? ''}\n${params.stderr}\n${params.stdout}`;
-  if (RATE_LIMIT_RE.test(combined)) return 'rate_limited';
+  // Check structured CLI error and stderr only; avoid scanning normal stdout (code/tool output)
+  // which can contain benign strings like "app.ts:429". Fall back to tail of stdout only when
+  // both parsedError and stderr are completely empty on a non-zero exit.
+  const primary = `${params.parsedError ?? ''}\n${params.stderr}`.trim();
+  if (primary) {
+    return RATE_LIMIT_RE.test(primary) ? 'rate_limited' : 'error';
+  }
+  if (params.exitCode !== 0 && params.stdout.trim()) {
+    const tail = params.stdout.trim().slice(-500);
+    if (RATE_LIMIT_RE.test(tail)) return 'rate_limited';
+  }
   return 'error';
 }
 
@@ -510,6 +534,8 @@ export function parseClaudeOutput(params: {
 
   const isError = Boolean(obj?.is_error) || exitCode !== 0 || !obj;
   const resultText = typeof obj?.result === 'string' ? obj.result : '';
+  const modelSource: MetadataSource = runtimeModel ? 'runtime' : 'unknown';
+  const effortSource: MetadataSource = runtimeEffort ? 'config' : 'unknown';
 
   if (isError || !resultText.trim()) {
     const parsedError =
@@ -522,6 +548,8 @@ export function parseClaudeOutput(params: {
       text: resultText,
       runtimeModel,
       runtimeEffort,
+      modelSource,
+      effortSource,
       sessionId,
       error: summarizeError(parsedError, stderr, stdout, exitCode, timedOut),
       usage,
@@ -533,6 +561,8 @@ export function parseClaudeOutput(params: {
     text: resultText,
     runtimeModel,
     runtimeEffort,
+    modelSource,
+    effortSource,
     sessionId,
     error: null,
     usage,
@@ -554,6 +584,8 @@ export function parseCodexOutput(params: {
       text: '',
       runtimeModel: config.configuredModel,
       runtimeEffort: config.effort,
+      modelSource: config.configuredModel ? 'config' : 'unknown',
+      effortSource: config.effort ? 'config' : 'unknown',
       sessionId: null,
       error: 'Timed out waiting for codex CLI',
       usage: null,
@@ -563,6 +595,7 @@ export function parseCodexOutput(params: {
   let threadId: string | null = null;
   let lastAgentMessage = '';
   let jsonError: string | null = null;
+  let jsonlModel: string | null = null;
   let usage: Record<string, unknown> | null = null;
 
   for (const line of stdout.split(/\r?\n/)) {
@@ -572,6 +605,9 @@ export function parseCodexOutput(params: {
       const evt = JSON.parse(trimmed) as Record<string, unknown>;
       if (evt.type === 'thread.started' && typeof evt.thread_id === 'string') {
         threadId = evt.thread_id;
+        if (typeof evt.model === 'string' && evt.model.trim()) {
+          jsonlModel = evt.model.trim();
+        }
       } else if (evt.type === 'item.completed' && evt.item && typeof evt.item === 'object') {
         const item = evt.item as Record<string, unknown>;
         if (item.type === 'agent_message' && typeof item.text === 'string') {
@@ -593,14 +629,23 @@ export function parseCodexOutput(params: {
     }
   }
 
+  const resolvedModel = jsonlModel ?? config.configuredModel;
+  const modelSource: MetadataSource = jsonlModel ? 'runtime' : config.configuredModel ? 'config' : 'unknown';
+  const effortSource: MetadataSource = config.effort ? 'config' : 'unknown';
+
   const text = lastMessageText.trim() ? lastMessageText : lastAgentMessage;
   if (exitCode !== 0 || jsonError || !text.trim()) {
-    const parsedError = jsonError || (!text.trim() ? 'Empty review result from codex' : null);
+    const parsedError =
+      jsonError ||
+      (stderr.trim() ? stderr.trim() : null) ||
+      (!text.trim() ? 'Empty review result from codex' : null);
     return {
       status: classifyError({ exitCode, timedOut, stdout, stderr, parsedError }),
       text,
-      runtimeModel: config.configuredModel,
+      runtimeModel: resolvedModel,
       runtimeEffort: config.effort,
+      modelSource,
+      effortSource,
       sessionId: threadId,
       error: summarizeError(parsedError, stderr, stdout, exitCode, timedOut),
       usage,
@@ -610,8 +655,10 @@ export function parseCodexOutput(params: {
   return {
     status: 'ok',
     text,
-    runtimeModel: config.configuredModel,
+    runtimeModel: resolvedModel,
     runtimeEffort: config.effort,
+    modelSource,
+    effortSource,
     sessionId: threadId,
     error: null,
     usage,
@@ -632,6 +679,8 @@ export function parseAgyOutput(params: {
       text: '',
       runtimeModel: config.configuredModel,
       runtimeEffort: config.effort,
+      modelSource: config.configuredModel ? 'config' : 'unknown',
+      effortSource: config.effort ? 'config' : 'unknown',
       sessionId: null,
       error: 'Timed out waiting for agy CLI',
       usage: null,
@@ -647,8 +696,10 @@ export function parseAgyOutput(params: {
       : null;
   const responseText = typeof obj?.response === 'string' ? obj.response : '';
   const statusStr = typeof obj?.status === 'string' ? obj.status : null;
-  const runtimeModel =
-    (typeof obj?.model === 'string' && obj.model.trim() ? obj.model.trim() : null) ?? config.configuredModel;
+  const reportedModel = typeof obj?.model === 'string' && obj.model.trim() ? obj.model.trim() : null;
+  const runtimeModel = reportedModel ?? config.configuredModel;
+  const modelSource: MetadataSource = reportedModel ? 'runtime' : config.configuredModel ? 'config' : 'unknown';
+  const effortSource: MetadataSource = config.effort ? 'config' : 'unknown';
 
   if (exitCode !== 0 || !obj || (statusStr && statusStr !== 'SUCCESS') || !responseText.trim()) {
     const parsedError =
@@ -661,6 +712,8 @@ export function parseAgyOutput(params: {
       text: responseText,
       runtimeModel,
       runtimeEffort: config.effort,
+      modelSource,
+      effortSource,
       sessionId,
       error: summarizeError(parsedError, stderr, stdout, exitCode, timedOut),
       usage,
@@ -672,6 +725,8 @@ export function parseAgyOutput(params: {
     text: responseText,
     runtimeModel,
     runtimeEffort: config.effort,
+    modelSource,
+    effortSource,
     sessionId,
     error: null,
     usage,
@@ -718,6 +773,8 @@ export function parseOpencodeOutput(params: {
   const exportedMeta = extractOpencodeModelFromExport(exportedSession);
   const runtimeModel = exportedMeta.model ?? config.configuredModel;
   const runtimeEffort = exportedMeta.effort ?? config.effort;
+  const modelSource: MetadataSource = exportedMeta.model ? 'runtime' : config.configuredModel ? 'config' : 'unknown';
+  const effortSource: MetadataSource = exportedMeta.effort ? 'runtime' : config.effort ? 'config' : 'unknown';
 
   if (timedOut) {
     return {
@@ -725,6 +782,8 @@ export function parseOpencodeOutput(params: {
       text: '',
       runtimeModel,
       runtimeEffort,
+      modelSource,
+      effortSource,
       sessionId: null,
       error: 'Timed out waiting for opencode CLI',
       usage: null,
@@ -769,12 +828,17 @@ export function parseOpencodeOutput(params: {
 
   const text = textChunks.join('');
   if (exitCode !== 0 || jsonError || !text.trim()) {
-    const parsedError = jsonError || (!text.trim() ? 'Empty review result from opencode' : null);
+    const parsedError =
+      jsonError ||
+      (stderr.trim() ? stderr.trim() : null) ||
+      (!text.trim() ? 'Empty review result from opencode' : null);
     return {
       status: classifyError({ exitCode, timedOut, stdout, stderr, parsedError }),
       text,
       runtimeModel,
       runtimeEffort,
+      modelSource,
+      effortSource,
       sessionId,
       error: summarizeError(parsedError, stderr, stdout, exitCode, timedOut),
       usage,
@@ -786,6 +850,8 @@ export function parseOpencodeOutput(params: {
     text,
     runtimeModel,
     runtimeEffort,
+    modelSource,
+    effortSource,
     sessionId,
     error: null,
     usage,
@@ -808,30 +874,189 @@ function hashFileSafe(filePath: string): string {
   }
 }
 
-export function captureGitSnapshot(cwd: string, ignoreDir?: string): GitWorkspaceSnapshot {
-  let repoRoot: string;
+function safeRealpath(filePath: string): string {
   try {
-    repoRoot = execFileSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
+    return fs.realpathSync(filePath);
   } catch {
-    return { isGitRepo: false, entries: new Map() };
+    return path.resolve(filePath);
+  }
+}
+
+function ensureSecureDir(dirPath: string): void {
+  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(dirPath, 0o700);
+  } catch {
+    // Ignore chmod errors on virtual/read-only filesystems
+  }
+}
+
+function writeSecureFile(filePath: string, content: string): void {
+  fs.writeFileSync(filePath, content, { encoding: 'utf8', mode: 0o600 });
+  try {
+    fs.chmodSync(filePath, 0o600);
+  } catch {
+    // Ignore chmod errors on virtual/read-only filesystems
+  }
+}
+
+let cachedBwrapUsable: boolean | null = null;
+
+export function isBwrapUsable(): boolean {
+  if (cachedBwrapUsable !== null) return cachedBwrapUsable;
+  try {
+    execFileSync('bwrap', ['--dev-bind', '/', '/', '--', 'true'], {
+      stdio: 'ignore',
+      timeout: 3000,
+    });
+    cachedBwrapUsable = true;
+  } catch {
+    cachedBwrapUsable = false;
+  }
+  return cachedBwrapUsable;
+}
+
+function isPathInsideOrEqual(candidate: string, parent: string): boolean {
+  const rel = path.relative(parent, candidate);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+export function wrapWithOsReadOnlySandbox(params: {
+  spec: InvocationSpec;
+  snapshot: GitWorkspaceSnapshot;
+  reviewDir: string;
+  cwd: string;
+  bwrapAvailable: boolean;
+}): { spec: InvocationSpec; sandboxMode: SandboxMode } {
+  const { spec, snapshot, reviewDir, cwd, bwrapAvailable } = params;
+
+  // Codex enforces its own kernel-level `-s read-only` sandbox; avoid nesting bwrap around it.
+  if (spec.agent === 'codex') {
+    return { spec, sandboxMode: 'codex-ro-sandbox' };
+  }
+
+  if (!bwrapAvailable || !snapshot.repoRoot) {
+    return { spec, sandboxMode: 'cli-only' };
+  }
+
+  const roPaths: string[] = [snapshot.repoRoot];
+  if (snapshot.gitCommonDir && !isPathInsideOrEqual(snapshot.gitCommonDir, snapshot.repoRoot)) {
+    roPaths.push(snapshot.gitCommonDir);
+  }
+  const realReviewDir = safeRealpath(reviewDir);
+  if (fs.existsSync(realReviewDir) && !roPaths.some((p) => isPathInsideOrEqual(realReviewDir, p))) {
+    roPaths.push(realReviewDir);
+  }
+
+  // For OpenCode, add `--standalone` inside bwrap so its private server executes inside the
+  // read-only mount namespace rather than delegating tool calls to an unconfined host daemon.
+  let innerArgs = spec.args;
+  if (spec.agent === 'opencode' && innerArgs[0] === 'run' && !innerArgs.includes('--standalone')) {
+    innerArgs = ['run', '--standalone', ...innerArgs.slice(1)];
+  }
+
+  const bwrapArgs: string[] = ['--dev-bind', '/', '/'];
+  for (const p of roPaths) {
+    bwrapArgs.push('--ro-bind', p, p);
+  }
+  bwrapArgs.push('--chdir', safeRealpath(cwd), '--', spec.command, ...innerArgs);
+
+  return {
+    spec: {
+      ...spec,
+      command: 'bwrap',
+      args: bwrapArgs,
+    },
+    sandboxMode: 'os-bwrap-ro',
+  };
+}
+
+export function captureGitSnapshot(cwd: string, ignoreDir?: string): GitWorkspaceSnapshot {
+  let rawToplevel: string;
+  try {
+    rawToplevel = execFileSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+  } catch (err) {
+    const stderr = (err as { stderr?: string | Buffer }).stderr?.toString('utf8') ?? '';
+    const isNotGit = /not a git repository/i.test(stderr);
+    return {
+      isGitRepo: false,
+      repoRoot: null,
+      gitCommonDir: null,
+      headSha: null,
+      error: isNotGit ? null : `git rev-parse --show-toplevel failed: ${stderr.trim() || String(err)}`,
+      entries: new Map(),
+    };
+  }
+
+  const repoRoot = safeRealpath(rawToplevel);
+  let gitCommonDir: string | null = null;
+  try {
+    const rawCommon = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    gitCommonDir = safeRealpath(rawCommon);
+  } catch (err) {
+    return {
+      isGitRepo: true,
+      repoRoot,
+      gitCommonDir: null,
+      headSha: null,
+      error: `git rev-parse --git-common-dir failed: ${err instanceof Error ? err.message : String(err)}`,
+      entries: new Map(),
+    };
+  }
+
+  let headSha: string | null = null;
+  try {
+    headSha = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--verify', 'HEAD'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+  } catch (err) {
+    const stderr = (err as { stderr?: string | Buffer }).stderr?.toString('utf8') ?? '';
+    if (/needed a single revision/i.test(stderr)) {
+      headSha = 'UNBORN';
+    } else {
+      return {
+        isGitRepo: true,
+        repoRoot,
+        gitCommonDir,
+        headSha: null,
+        error: `git rev-parse HEAD failed: ${stderr.trim() || String(err)}`,
+        entries: new Map(),
+      };
+    }
   }
 
   let ignoreRelPrefix: string | null = null;
   if (ignoreDir) {
-    const rel = path.relative(repoRoot, path.resolve(ignoreDir));
+    const rel = path.relative(repoRoot, safeRealpath(ignoreDir));
     if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
       ignoreRelPrefix = rel.replace(/\\/g, '/').replace(/\/+$/, '');
     }
   }
 
-  const raw = execFileSync('git', ['-C', repoRoot, 'status', '--porcelain=v1', '-z', '-uall'], {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'ignore'],
-    maxBuffer: 32 * 1024 * 1024,
-  });
+  let raw: string;
+  try {
+    raw = execFileSync('git', ['-C', repoRoot, 'status', '--porcelain=v1', '-z', '-uall'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: 32 * 1024 * 1024,
+    });
+  } catch (err) {
+    return {
+      isGitRepo: true,
+      repoRoot,
+      gitCommonDir,
+      headSha,
+      error: `git status failed: ${err instanceof Error ? err.message : String(err)}`,
+      entries: new Map(),
+    };
+  }
 
   const entries = new Map<string, string>();
   const tokens = raw.split('\0');
@@ -855,12 +1080,26 @@ export function captureGitSnapshot(cwd: string, ignoreDir?: string): GitWorkspac
     entries.set(relPath, `${status}:${hashFileSafe(absPath)}`);
   }
 
-  return { isGitRepo: true, entries };
+  return { isGitRepo: true, repoRoot, gitCommonDir, headSha, error: null, entries };
 }
 
 export function diffGitSnapshots(before: GitWorkspaceSnapshot, after: GitWorkspaceSnapshot): string[] {
-  if (!before.isGitRepo || !after.isGitRepo) return [];
+  if (before.error || after.error) {
+    return ['<git-snapshot-error>'];
+  }
+  if (before.isGitRepo !== after.isGitRepo) {
+    return ['<git-repo-state-changed>'];
+  }
+  if (!before.isGitRepo && !after.isGitRepo) {
+    return [];
+  }
   const mutated: string[] = [];
+  if (before.repoRoot !== after.repoRoot || before.gitCommonDir !== after.gitCommonDir) {
+    mutated.push('<git-repo-identity-changed>');
+  }
+  if (before.headSha !== after.headSha) {
+    mutated.push('<git-head-changed>');
+  }
   const allKeys = new Set([...before.entries.keys(), ...after.entries.keys()]);
   for (const key of allKeys) {
     if (before.entries.get(key) !== after.entries.get(key)) {
@@ -871,14 +1110,72 @@ export function diffGitSnapshots(before: GitWorkspaceSnapshot, after: GitWorkspa
   return mutated;
 }
 
-async function runProcess(spec: InvocationSpec, cwd: string, timeoutSec: number): Promise<{
+function isProcessGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+async function drainProcessGroup(pgid: number, graceMs: number): Promise<void> {
+  const deadline = Date.now() + graceMs;
+  while (Date.now() < deadline) {
+    if (!isProcessGroupAlive(pgid)) return;
+    await new Promise((r) => setTimeout(r, PROCESS_POLL_MS));
+  }
+  if (isProcessGroupAlive(pgid)) {
+    try {
+      process.kill(-pgid, 'SIGKILL');
+    } catch {
+      // Group already exited
+    }
+    const killDeadline = Date.now() + 2000;
+    while (Date.now() < killDeadline) {
+      if (!isProcessGroupAlive(pgid)) return;
+      await new Promise((r) => setTimeout(r, PROCESS_POLL_MS));
+    }
+  }
+}
+
+async function runProcess(params: {
+  spec: InvocationSpec;
+  cwd: string;
+  timeoutSec: number;
+  rawStdoutPath: string;
+  rawStderrPath: string;
+}): Promise<{
   exitCode: number | null;
   timedOut: boolean;
   stdout: string;
   stderr: string;
   durationMs: number;
 }> {
+  const { spec, cwd, timeoutSec, rawStdoutPath, rawStderrPath } = params;
   const start = Date.now();
+
+  const stdoutFd = fs.openSync(rawStdoutPath, 'w', 0o600);
+  const stderrFd = fs.openSync(rawStderrPath, 'w', 0o600);
+  try {
+    fs.chmodSync(rawStdoutPath, 0o600);
+    fs.chmodSync(rawStderrPath, 0o600);
+  } catch {
+    // Ignore on virtual filesystems
+  }
+  const stdoutStream = fs.createWriteStream('', { fd: stdoutFd, autoClose: true });
+  const stderrStream = fs.createWriteStream('', { fd: stderrFd, autoClose: true });
+
+  const closeStream = (stream: fs.WriteStream): Promise<void> =>
+    new Promise((res) => {
+      if (stream.writableFinished || stream.destroyed) {
+        res();
+        return;
+      }
+      stream.once('finish', () => res());
+      stream.once('error', () => res());
+      stream.end();
+    });
 
   return new Promise((resolve) => {
     const child = spawn(spec.command, spec.args, {
@@ -889,46 +1186,70 @@ async function runProcess(spec: InvocationSpec, cwd: string, timeoutSec: number)
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let timedOut = false;
     let settled = false;
-    let killTimer: NodeJS.Timeout | null = null;
-
-    const killGroup = (signal: NodeJS.Signals) => {
-      if (typeof child.pid === 'number') {
-        try {
-          process.kill(-child.pid, signal);
-        } catch {
-          try {
-            child.kill(signal);
-          } catch {
-            // Process already exited
-          }
-        }
-      }
-    };
+    let drainPromise: Promise<void> | null = null;
 
     const timeoutHandle = setTimeout(() => {
       timedOut = true;
-      killGroup('SIGTERM');
-      killTimer = setTimeout(() => killGroup('SIGKILL'), KILL_GRACE_MS);
+      if (typeof child.pid === 'number') {
+        try {
+          process.kill(-child.pid, 'SIGTERM');
+        } catch {
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            // Already exited
+          }
+        }
+        drainPromise = drainProcessGroup(child.pid, KILL_GRACE_MS);
+      }
     }, timeoutSec * 1000);
 
-    child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
-    child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdoutStream.write(chunk);
+      if (stdoutBytes < MAX_MEMORY_CAPTURE_BYTES) {
+        const remaining = MAX_MEMORY_CAPTURE_BYTES - stdoutBytes;
+        const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+        stdoutChunks.push(slice);
+        stdoutBytes += slice.length;
+      }
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrStream.write(chunk);
+      if (stderrBytes < MAX_MEMORY_CAPTURE_BYTES) {
+        const remaining = MAX_MEMORY_CAPTURE_BYTES - stderrBytes;
+        const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+        stderrChunks.push(slice);
+        stderrBytes += slice.length;
+      }
+    });
 
     const finish = (exitCode: number | null, spawnErr?: Error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeoutHandle);
-      if (killTimer) clearTimeout(killTimer);
-      const stderrBuf = Buffer.concat(stderrChunks).toString('utf8');
-      resolve({
-        exitCode,
-        timedOut,
-        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-        stderr: spawnErr ? `${stderrBuf}\n${spawnErr.message}`.trim() : stderrBuf,
-        durationMs: Date.now() - start,
-      });
+
+      void (async () => {
+        // Ensure entire detached process group (including SIGTERM-ignoring descendants)
+        // is completely terminated before returning to post-run git snapshotting.
+        if (timedOut && drainPromise) {
+          await drainPromise;
+        }
+        await Promise.all([closeStream(stdoutStream), closeStream(stderrStream)]);
+
+        const stderrBuf = Buffer.concat(stderrChunks).toString('utf8');
+        resolve({
+          exitCode,
+          timedOut,
+          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+          stderr: spawnErr ? `${stderrBuf}\n${spawnErr.message}`.trim() : stderrBuf,
+          durationMs: Date.now() - start,
+        });
+      })();
     };
 
     child.on('error', (err) => finish(null, err));
@@ -957,10 +1278,12 @@ async function runSingleReviewer(params: {
   filePrefix: 'blind' | 'verify';
   cwd: string;
   timeoutSec: number;
+  snapshot: GitWorkspaceSnapshot;
+  bwrapAvailable: boolean;
 }): Promise<ReviewerRunRecord> {
-  const { agent, prompt, reviewDir, roundDir, filePrefix, cwd, timeoutSec } = params;
+  const { agent, prompt, reviewDir, roundDir, filePrefix, cwd, timeoutSec, snapshot, bwrapAvailable } = params;
   const rawDir = path.join(roundDir, 'raw');
-  fs.mkdirSync(rawDir, { recursive: true });
+  ensureSecureDir(rawDir);
 
   const outputPath = path.join(roundDir, `${filePrefix}-${agent}.md`);
   const rawStdoutPath = path.join(rawDir, `${filePrefix}-${agent}.stdout`);
@@ -972,17 +1295,29 @@ async function runSingleReviewer(params: {
   fs.rmSync(outputPath, { force: true });
 
   const config = detectAgentConfig(agent);
-  const spec = buildInvocation({
+  const rawSpec = buildInvocation({
     agent,
     prompt,
     reviewDir,
     outputFile: codexLastPath,
     timeoutSec,
   });
+  const { spec, sandboxMode } = wrapWithOsReadOnlySandbox({
+    spec: rawSpec,
+    snapshot,
+    reviewDir,
+    cwd,
+    bwrapAvailable,
+  });
 
-  const proc = await runProcess(spec, cwd, timeoutSec);
-  fs.writeFileSync(rawStdoutPath, proc.stdout, 'utf8');
-  fs.writeFileSync(rawStderrPath, proc.stderr, 'utf8');
+  const proc = await runProcess({ spec, cwd, timeoutSec, rawStdoutPath, rawStderrPath });
+  if (fs.existsSync(codexLastPath)) {
+    try {
+      fs.chmodSync(codexLastPath, 0o600);
+    } catch {
+      // Ignore
+    }
+  }
 
   let parsed: ParsedAgentResult;
   if (agent === 'claude') {
@@ -1033,18 +1368,26 @@ async function runSingleReviewer(params: {
     });
   }
 
-  fs.writeFileSync(outputPath, parsed.text, 'utf8');
+  writeSecureFile(outputPath, parsed.text);
 
-  const model = parsed.runtimeModel ?? config.configuredModel ?? 'unknown';
+  const modelSource: MetadataSource =
+    parsed.modelSource ?? (parsed.runtimeModel ? 'runtime' : config.configuredModel ? 'config' : 'unknown');
+  const effortSource: MetadataSource =
+    parsed.effortSource ?? (parsed.runtimeEffort ? 'runtime' : config.effort ? 'config' : 'unknown');
+  const confirmedRuntimeModel = modelSource === 'runtime' ? parsed.runtimeModel : null;
+  const model = confirmedRuntimeModel ?? config.configuredModel ?? 'unknown';
   const effort = parsed.runtimeEffort ?? config.effort ?? 'default';
 
   return {
     agent,
     status: parsed.status,
     configuredModel: config.configuredModel,
-    runtimeModel: parsed.runtimeModel,
+    runtimeModel: confirmedRuntimeModel,
     model,
+    modelSource,
     effort,
+    effortSource,
+    sandboxMode,
     durationMs: proc.durationMs,
     exitCode: proc.exitCode,
     timedOut: proc.timedOut,
@@ -1077,9 +1420,11 @@ export function buildGitDiffArgs(options: {
   return args;
 }
 
-function collectCaseDirs(cwd: string, destCasesDir: string): string[] {
+function collectCaseDirs(cwd: string, destCasesDir: string, excludeDir?: string): string[] {
   const copied: string[] = [];
   const skipDirs = new Set(['.git', 'node_modules', 'target', 'dist', 'build', '.next', '.venv', 'vendor']);
+  const realExclude = excludeDir ? safeRealpath(excludeDir) : null;
+  const realDest = safeRealpath(destCasesDir);
 
   const walk = (dir: string, depth: number) => {
     if (depth > 4) return;
@@ -1093,6 +1438,13 @@ function collectCaseDirs(cwd: string, destCasesDir: string): string[] {
       if (!ent.isDirectory()) continue;
       if (skipDirs.has(ent.name)) continue;
       const full = path.join(dir, ent.name);
+      const realFull = safeRealpath(full);
+      if (
+        (realExclude && isPathInsideOrEqual(realFull, realExclude)) ||
+        isPathInsideOrEqual(realFull, realDest)
+      ) {
+        continue;
+      }
       if (/^(?:cases?|testcases?)$/i.test(ent.name)) {
         const rel = path.relative(cwd, full).replace(/[/\\]/g, '__');
         const target = path.join(destCasesDir, rel || ent.name);
@@ -1153,6 +1505,16 @@ function getRequiredStringFlag(flags: Record<string, string | boolean>, key: str
   return val;
 }
 
+function getBooleanFlag(flags: Record<string, string | boolean>, key: string): boolean {
+  const val = flags[key];
+  if (val === undefined) return false;
+  if (typeof val === 'boolean') return val;
+  const normalized = val.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1') return true;
+  if (normalized === 'false' || normalized === '0') return false;
+  throw new Error(`Flag --${key} must be a boolean (true/false), got "${val}"`);
+}
+
 function getNumberFlag(flags: Record<string, string | boolean>, key: string, fallback: number): number {
   const raw = getStringFlag(flags, key);
   if (!raw) return fallback;
@@ -1179,10 +1541,22 @@ Exit codes:
   3  Workspace mutation detected (a reviewer modified repository files)`);
 }
 
+function verifyGitCommit(cwd: string, rev: string, label: string): string {
+  try {
+    return execFileSync('git', ['-C', cwd, 'rev-parse', '--verify', '--end-of-options', `${rev}^{commit}`], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+  } catch (err) {
+    const stderr = (err as { stderr?: string | Buffer }).stderr?.toString('utf8')?.trim() ?? '';
+    throw new Error(`Invalid --${label} revision "${rev}": ${stderr || String(err)}`);
+  }
+}
+
 async function handleDetect(flags: Record<string, string | boolean>): Promise<number> {
   const hostRaw = getStringFlag(flags, 'host');
   const reviewersRaw = getStringFlag(flags, 'reviewers');
-  const allowSelf = Boolean(flags['allow-self']);
+  const allowSelf = getBooleanFlag(flags, 'allow-self');
 
   let host: AgentKind | null = null;
   if (hostRaw) {
@@ -1211,6 +1585,7 @@ async function handleDetect(flags: Record<string, string | boolean>): Promise<nu
         host,
         selectedReviewers: selection.reviewers,
         minRequiredSuccess: selection.minRequiredSuccess,
+        osReadOnlySandboxAvailable: isBwrapUsable(),
         agents,
       },
       null,
@@ -1224,7 +1599,7 @@ async function handlePrepare(flags: Record<string, string | boolean>): Promise<n
   const reviewDir = path.resolve(getRequiredStringFlag(flags, 'review-dir'));
   const base = getRequiredStringFlag(flags, 'base');
   const head = getStringFlag(flags, 'head') ?? 'HEAD';
-  const includeWorkingTree = Boolean(flags['include-working-tree']);
+  const includeWorkingTree = getBooleanFlag(flags, 'include-working-tree');
   const scopeRaw = getStringFlag(flags, 'scope') ?? 'both';
   const cwd = path.resolve(getStringFlag(flags, 'cwd') ?? process.cwd());
 
@@ -1232,24 +1607,31 @@ async function handlePrepare(flags: Record<string, string | boolean>): Promise<n
     throw new Error(`Invalid --scope "${scopeRaw}". Expected: both, test, code`);
   }
 
-  const casesDir = path.join(reviewDir, 'cases');
-  fs.mkdirSync(casesDir, { recursive: true });
+  const baseSha = verifyGitCommit(cwd, base, 'base');
+  const verifiedHeadSha = includeWorkingTree ? verifyGitCommit(cwd, 'HEAD', 'head') : verifyGitCommit(cwd, head, 'head');
 
-  const diffArgs = buildGitDiffArgs({ base, head, includeWorkingTree, scope: scopeRaw });
+  ensureSecureDir(reviewDir);
+  const casesDir = path.join(reviewDir, 'cases');
+  fs.rmSync(casesDir, { recursive: true, force: true });
+  ensureSecureDir(casesDir);
+
+  const diffArgs = buildGitDiffArgs({
+    base: baseSha,
+    head: verifiedHeadSha,
+    includeWorkingTree,
+    scope: scopeRaw,
+  });
   const diffText = execFileSync('git', ['-C', cwd, ...diffArgs], {
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
   });
 
   const diffPath = path.join(reviewDir, 'input.diff');
-  fs.writeFileSync(diffPath, diffText, 'utf8');
+  writeSecureFile(diffPath, diffText);
 
-  const baseSha = execFileSync('git', ['-C', cwd, 'rev-parse', base], { encoding: 'utf8' }).trim();
-  const headSha = includeWorkingTree
-    ? `${execFileSync('git', ['-C', cwd, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()}+dirty`
-    : execFileSync('git', ['-C', cwd, 'rev-parse', head], { encoding: 'utf8' }).trim();
+  const headSha = includeWorkingTree ? `${verifiedHeadSha}+dirty` : verifiedHeadSha;
 
-  const copiedCaseDirs = scopeRaw === 'code' ? [] : collectCaseDirs(cwd, casesDir);
+  const copiedCaseDirs = scopeRaw === 'code' ? [] : collectCaseDirs(cwd, casesDir, reviewDir);
   const diffLines = diffText ? diffText.split(/\r?\n/).length : 0;
   const untrackedFiles = includeWorkingTree
     ? execFileSync('git', ['-C', cwd, 'ls-files', '--others', '--exclude-standard'], {
@@ -1287,7 +1669,7 @@ async function handleReview(flags: Record<string, string | boolean>): Promise<nu
   const promptFile = path.resolve(getRequiredStringFlag(flags, 'prompt-file'));
   const hostRaw = getStringFlag(flags, 'host');
   const reviewersRaw = getStringFlag(flags, 'reviewers');
-  const allowSelf = Boolean(flags['allow-self']);
+  const allowSelf = getBooleanFlag(flags, 'allow-self');
   const timeoutSec = getNumberFlag(flags, 'timeout-sec', DEFAULT_TIMEOUT_SEC);
   const cwd = path.resolve(getStringFlag(flags, 'cwd') ?? process.cwd());
 
@@ -1311,10 +1693,22 @@ async function handleReview(flags: Record<string, string | boolean>): Promise<nu
     throw new Error(`Prompt file is empty: ${promptFile}`);
   }
 
+  ensureSecureDir(reviewDir);
   const roundDir = path.join(reviewDir, `round-${round}`);
-  fs.mkdirSync(roundDir, { recursive: true });
+  ensureSecureDir(roundDir);
 
   const beforeSnap = captureGitSnapshot(cwd, reviewDir);
+  if (!beforeSnap.isGitRepo || beforeSnap.error) {
+    throw new Error(
+      `Cannot establish pre-review git workspace snapshot in ${cwd}: ${beforeSnap.error ?? 'not a git repository'}`,
+    );
+  }
+
+  const bwrapAvailable = isBwrapUsable();
+  if (!bwrapAvailable && reviewers.some((a) => a !== 'codex')) {
+    console.error('WARNING: bwrap OS read-only sandbox unavailable; falling back to CLI read-only flags + git snapshot guard.');
+  }
+
   const startedAt = new Date().toISOString();
 
   const results = await Promise.all(
@@ -1327,6 +1721,8 @@ async function handleReview(flags: Record<string, string | boolean>): Promise<nu
         filePrefix: 'blind',
         cwd,
         timeoutSec,
+        snapshot: beforeSnap,
+        bwrapAvailable,
       }),
     ),
   );
@@ -1351,6 +1747,7 @@ async function handleReview(flags: Record<string, string | boolean>): Promise<nu
     failedCount,
     partial,
     sufficient,
+    osReadOnlySandbox: bwrapAvailable,
     workspaceMutated,
     mutatedFiles,
     startedAt,
@@ -1360,7 +1757,7 @@ async function handleReview(flags: Record<string, string | boolean>): Promise<nu
   };
 
   const manifestPath = path.join(roundDir, 'blind-manifest.json');
-  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+  writeSecureFile(manifestPath, JSON.stringify(manifest, null, 2));
 
   console.log(JSON.stringify({ manifestPath, ...manifest }, null, 2));
 
@@ -1416,10 +1813,22 @@ async function handleVerify(flags: Record<string, string | boolean>): Promise<nu
     ? getNumberFlag(flags, 'min-success', 1)
     : 1;
 
+  ensureSecureDir(reviewDir);
   const roundDir = path.join(reviewDir, `round-${round}`);
-  fs.mkdirSync(roundDir, { recursive: true });
+  ensureSecureDir(roundDir);
 
   const beforeSnap = captureGitSnapshot(cwd, reviewDir);
+  if (!beforeSnap.isGitRepo || beforeSnap.error) {
+    throw new Error(
+      `Cannot establish pre-verify git workspace snapshot in ${cwd}: ${beforeSnap.error ?? 'not a git repository'}`,
+    );
+  }
+
+  const bwrapAvailable = isBwrapUsable();
+  if (!bwrapAvailable && jobs.some((j) => j.agent !== 'codex')) {
+    console.error('WARNING: bwrap OS read-only sandbox unavailable; falling back to CLI read-only flags + git snapshot guard.');
+  }
+
   const startedAt = new Date().toISOString();
 
   const results = await Promise.all(
@@ -1432,6 +1841,8 @@ async function handleVerify(flags: Record<string, string | boolean>): Promise<nu
         filePrefix: 'verify',
         cwd,
         timeoutSec,
+        snapshot: beforeSnap,
+        bwrapAvailable,
       }),
     ),
   );
@@ -1456,6 +1867,7 @@ async function handleVerify(flags: Record<string, string | boolean>): Promise<nu
     failedCount,
     partial,
     sufficient,
+    osReadOnlySandbox: bwrapAvailable,
     workspaceMutated,
     mutatedFiles,
     startedAt,
@@ -1465,7 +1877,7 @@ async function handleVerify(flags: Record<string, string | boolean>): Promise<nu
   };
 
   const manifestPath = path.join(roundDir, 'verify-manifest.json');
-  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+  writeSecureFile(manifestPath, JSON.stringify(manifest, null, 2));
 
   console.log(JSON.stringify({ manifestPath, ...manifest }, null, 2));
 
@@ -1477,7 +1889,7 @@ async function handleVerify(flags: Record<string, string | boolean>): Promise<nu
 async function main(): Promise<void> {
   try {
     const { command, flags } = parseCliArgs(process.argv.slice(2));
-    if (command === 'help' || command === '--help' || command === '-h' || flags.help) {
+    if (command === 'help' || command === '--help' || command === '-h' || getBooleanFlag(flags, 'help')) {
       printHelp();
       process.exit(0);
     }
@@ -1504,7 +1916,7 @@ async function main(): Promise<void> {
 
 const isMain =
   process.argv[1] !== undefined &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  safeRealpath(process.argv[1]) === safeRealpath(fileURLToPath(import.meta.url));
 
 if (isMain) {
   void main();

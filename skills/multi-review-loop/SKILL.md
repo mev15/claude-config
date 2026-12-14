@@ -11,9 +11,13 @@ description: "Use when code and/or tests are ready for independent multi-agent b
 
 ## Core Rules (Iron Laws)
 
-1. **防自审选型**：默认自动排除当前主控 Agent，选用另外 3 个外部 Agent（`claude`、`codex`、`agy`、`opencode` 中除 `--host` 外的 3 个）。除非用户显式指定单模型（`--reviewers <one>`），禁止只跑 1 个模型。
-2. **尊重默认模型与 Effort**：严禁覆写各 reviewer 的默认模型或降低其默认 reasoning effort；实际使用的模型与 effort 由 runner 现场采集，如实写入 PR 评论。
-3. **只读隔离铁律**：所有 reviewer 均以只读模式在 headless 子进程并发执行，严禁修改任何项目文件；runner 在每次并发前后对 git 工作区拍哈希快照，发现任何文件被改动直接以退出码 `3` 报错中止。
+1. **防自审选型**：默认自动排除当前主控 Agent，选用另外 3 个外部 Agent（`claude`、`codex`、`agy`、`opencode` 中除 `--host` 外的 3 个）。主控调用 runner 时必须始终传入 `--host "$HOST"`（即使显式指定 `--reviewers` 也要传 `--host` 以触发防自审校验）。除非用户显式指定单模型（`--reviewers <one>`），禁止只跑 1 个模型。
+2. **尊重默认模型与 Effort**：严禁覆写各 reviewer 的默认模型或降低其默认 reasoning effort；实际模型与 effort 由 runner 现场采集并区分来源（`runtime` 运行期确认 vs `config` 配置推断），如实写入 PR 评论。
+3. **只读隔离铁律**：
+   - Codex 使用原生 `-s read-only` 沙箱；
+   - Linux 主机存在可用 `bwrap` 时，runner 自动用 `bwrap --ro-bind` 将目标仓库根目录、`.git` common dir 及 `$REVIEW_DIR` 内核级只读挂载包裹 `claude` / `agy` / `opencode`（并对 `opencode` 注入 `--standalone` 防止工具调用逃逸至宿主机后台守护进程）；
+   - 无 `bwrap` 环境（如 macOS）回退至 CLI 级只读参数并在 manifest 记录 `sandboxMode: "cli-only"`；
+   - 所有平台均由 runner 在前后对 git 仓库身份、`HEAD` 与工作区文件哈希做强快照校验（fail-closed），任何变动立即以退出码 `3` 报错中止。
 4. **容错底线（至少 2 个成功）**：
    - 多模型审查时，若 1 个 reviewer 遇 429 / 超时 / 异常，**本轮先用其余 2 个成功模型继续**，并在 PR 评论对应列明确标注 `⚠️ <原因>`；
    - 若成功数 `< 2`（只剩 1 个或 0 个），runner 返回退出码 `2`，**立即报错中止并汇报用户**（绝不静默降级或用内部代理顶替），除非本次明确指定了单模型审查（`--reviewers <one>`）。
@@ -53,11 +57,12 @@ Round N:
 
 ### Step 0: Prepare Isolated Review Context
 
-每次 review 会话必须使用独占目录，避免同机并发会话互相覆盖：
+每次 review 会话必须使用随机独占目录且权限限定为 `0700`（产物文件 `0600`），避免同机并发会话互相覆盖或向其他本地用户泄露源码：
 
 ```bash
-REVIEW_DIR="/tmp/multi-review/$(basename "$PWD")-$(git branch --show-current 2>/dev/null | tr '/' '-')-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$REVIEW_DIR" && echo "$REVIEW_DIR"
+mkdir -p -m 0700 /tmp/multi-review
+REVIEW_DIR=$(mktemp -d "/tmp/multi-review/$(basename "$PWD")-$(git branch --show-current 2>/dev/null | tr '/' '-')-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+chmod 0700 "$REVIEW_DIR" && echo "$REVIEW_DIR"
 ```
 
 记住展开后的 `$REVIEW_DIR` 绝对路径（写进 prompt 给外部 reviewer 的路径必须全部展开）。
@@ -225,11 +230,11 @@ $RUN_TS verify \
 ## Multi-Agent Review Report
 
 - **审查范围**：`<BASE_SHA_SHORT>..<HEAD_SHA_SHORT>`（`scope=both`，共 <K> 轮，最终状态：✅ 通过 / ⚠️ 达上限）
-- **参与模型与默认 Effort**：
+- **参与模型与默认 Effort**（按 manifest 中的 `modelSource` / `effortSource` 标明 `runtime` 或 `config`）：
   - 主控：`<host>` · `<exact_model>` · `effort=<effort>`
-  - Reviewer 1：`<agent1>` · `<runtime_model>` · `effort=<effort>`
-  - Reviewer 2：`<agent2>` · `<runtime_model>` · `effort=<effort>`
-  - Reviewer 3：`<agent3>` · `<runtime_model>` · `effort=<effort>`
+  - Reviewer 1：`<agent1>` · `<model>` (`<modelSource>`) · `effort=<effort>` (`<effortSource>`)
+  - Reviewer 2：`<agent2>` · `<model>` (`<modelSource>`) · `effort=<effort>` (`<effortSource>`)
+  - Reviewer 3：`<agent3>` · `<model>` (`<modelSource>`) · `effort=<effort>` (`<effortSource>`)
 
 ### Round 1（基线 `<sha>`）
 
