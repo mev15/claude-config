@@ -81,6 +81,7 @@ export interface ReviewerRunRecord {
 }
 
 export interface RunManifest {
+  skillVersion: string;
   phase: 'review' | 'verify';
   round: number;
   host: AgentKind | null;
@@ -115,6 +116,102 @@ const MAX_MEMORY_CAPTURE_BYTES = 16 * 1024 * 1024;
 const MAX_SINGLE_LINE_BYTES = 2 * 1024 * 1024;
 const MAX_STDERR_TAIL_BYTES = 64 * 1024;
 const PROCESS_POLL_MS = 50;
+
+function parseYamlScalar(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('"')) {
+    const m = trimmed.match(/^"([^"\r\n]*)"(?:\s*(?:#.*)?)?$/);
+    const val = m?.[1]?.trim() ?? '';
+    return val || null;
+  }
+  if (trimmed.startsWith("'")) {
+    const m = trimmed.match(/^'([^'\r\n]*)'(?:\s*(?:#.*)?)?$/);
+    const val = m?.[1]?.trim() ?? '';
+    return val || null;
+  }
+  if (trimmed.startsWith('#')) return null;
+  const unquoted = trimmed.replace(/\s+#.*$/, '').trim();
+  if (!unquoted || unquoted === '>' || unquoted === '>-' || unquoted === '|' || unquoted === '|-') {
+    return null;
+  }
+  return unquoted;
+}
+
+export function parseSkillVersion(markdown: string): string | null {
+  const normalized = markdown.replace(/^\uFEFF/, '');
+  const lines = normalized.split(/\r?\n/);
+  if (lines[0]?.trim() !== '---') return null;
+
+  let endIdx = -1;
+  for (let i = 1; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (trimmed === '---' || trimmed === '...') {
+      endIdx = i;
+      break;
+    }
+  }
+  if (endIdx < 0) return null;
+
+  const fmLines = lines.slice(1, endIdx);
+  let inMetadata = false;
+  let metadataIndent: number | null = null;
+  let topLevelVersion: string | null = null;
+
+  for (const line of fmLines) {
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+
+    const topMatch = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
+    if (topMatch) {
+      const [, key, rawVal] = topMatch;
+      if (key === 'metadata') {
+        const rest = rawVal.replace(/\s*#.*$/, '').trim();
+        inMetadata = rest === '';
+        metadataIndent = null;
+      } else {
+        inMetadata = false;
+        metadataIndent = null;
+        if (key === 'version' && topLevelVersion === null) {
+          topLevelVersion = parseYamlScalar(rawVal);
+        }
+      }
+      continue;
+    }
+
+    if (!/^[ \t]/.test(line)) {
+      inMetadata = false;
+      metadataIndent = null;
+      continue;
+    }
+
+    if (inMetadata) {
+      const childMatch = line.match(/^([ \t]+)([A-Za-z0-9_-]+):\s*(.*)$/);
+      if (!childMatch) continue;
+      const [, indent, key, rawVal] = childMatch;
+      if (metadataIndent === null) {
+        metadataIndent = indent.length;
+      }
+      if (indent.length === metadataIndent && key === 'version') {
+        const parsed = parseYamlScalar(rawVal);
+        if (parsed) return parsed;
+      }
+    }
+  }
+
+  return topLevelVersion;
+}
+
+export function readSkillVersion(skillMdPath?: string): string {
+  const resolvedPath =
+    skillMdPath ??
+    path.resolve(path.dirname(safeRealpath(fileURLToPath(import.meta.url))), '..', 'SKILL.md');
+  try {
+    const content = fs.readFileSync(resolvedPath, 'utf8');
+    return parseSkillVersion(content) ?? 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
 
 export function isAgentKind(value: string): value is AgentKind {
   return (ALL_AGENTS as readonly string[]).includes(value);
@@ -2495,7 +2592,8 @@ function getNumberFlag(flags: Record<string, string | boolean>, key: string, fal
 }
 
 function printHelp(): void {
-  console.log(`Usage: node --experimental-strip-types --no-warnings review-runner.ts <command> [options]
+  console.log(`multi-review-loop review-runner (skill v${readSkillVersion()})
+Usage: node --experimental-strip-types --no-warnings review-runner.ts <command> [options]
 
 Commands:
   detect   --host <agent> [--reviewers <csv>] [--allow-self]
@@ -2551,6 +2649,7 @@ async function handleDetect(flags: Record<string, string | boolean>): Promise<nu
   console.log(
     JSON.stringify(
       {
+        skillVersion: readSkillVersion(),
         host,
         selectedReviewers: selection.reviewers,
         minRequiredSuccess: selection.minRequiredSuccess,
@@ -2629,6 +2728,7 @@ async function handlePrepare(flags: Record<string, string | boolean>): Promise<n
   console.log(
     JSON.stringify(
       {
+        skillVersion: readSkillVersion(),
         reviewDir,
         diffPath,
         casesDir,
@@ -2728,6 +2828,7 @@ async function handleReview(flags: Record<string, string | boolean>): Promise<nu
   const partial = failedCount > 0 && sufficient;
 
   const manifest: RunManifest = {
+    skillVersion: readSkillVersion(),
     phase: 'review',
     round,
     host,
@@ -2860,6 +2961,7 @@ async function handleVerify(flags: Record<string, string | boolean>): Promise<nu
   const partial = failedCount > 0 && sufficient;
 
   const manifest: RunManifest = {
+    skillVersion: readSkillVersion(),
     phase: 'verify',
     round,
     host,

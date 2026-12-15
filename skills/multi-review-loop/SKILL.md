@@ -1,6 +1,8 @@
 ---
 name: multi-review-loop
 description: "Use when code and/or tests are ready for independent multi-agent blind review. Automatically picks the other 3 external agents (from Claude/Codex/AGY/OpenCode) to blind-review in parallel, de-biased cross-checks missed Critical/Important findings, fixes in a loop, and posts one consolidated round-by-round PR comment. Triggers on 'multi review', '多模型 review', '多 agent review', '会审', '/multi-review-loop'."
+metadata:
+  version: "1.0.0"
 ---
 
 # Multi-Review Loop
@@ -234,12 +236,14 @@ $RUN_TS verify \
 整个 review loop 结束后（通过或达到 5 轮上限），将 **Round 1 ~ Round N 的全部明细与裁决**合并生成 `$REVIEW_DIR/pr-comment.md`，并在对话中直接展示，同时：
 - 若当前分支已有 PR：用 `gh pr comment <PR_NUMBER> --body-file "$REVIEW_DIR/pr-comment.md"`（跨 fork 仓库按项目要求加 `-R <owner>/<repo>`）一次性发出 **1 条完整评论**；
 - 若尚未开 PR：保存 `$REVIEW_DIR/pr-comment.md` 并在对话汇报中提示，待 `gh pr create` 后立即补发该评论。
+- **版本号来源**：评论顶部的 `Skill 版本` 必须从 runner 输出（`detect` / `blind-manifest.json`）中的 `skillVersion` 原样抄录，严禁手写或凭记忆填写，方便后续按版本排查问题。
 
 #### PR 评论格式（无模型战绩统计表；表格仅放短字段与各 Agent 结论，位置与根因详述放在表格下方逐条列出）
 
 ```markdown
 ## Multi-Agent Review Report
 
+- **Skill 版本**：`multi-review-loop v<skillVersion>`
 - **审查范围**：`<BASE_SHA_SHORT>..<HEAD_SHA_SHORT>`（`scope=both`，共 <K> 轮，最终状态：✅ 通过 / ⚠️ 达上限）
 - **参与模型与默认 Effort**（按 manifest 中的 `modelSource` / `effortSource` 标明 `runtime` 或 `config`）：
   - 主控：`<host>` · `<exact_model>` · `effort=<effort>`
