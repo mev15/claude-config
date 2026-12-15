@@ -154,7 +154,7 @@ $RUN_TS review \
 
 ### Step 2: Root-Cause Clustering & De-biased Cross-Verification
 
-1. **按根因聚类**：主控阅读所有成功的盲审报告，把**修改同一处逻辑即可同时消除**的发现合并为同一条 Finding ID（如 `R1-1`, `R1-2`），记录每个 reviewer 首轮是否命中及其定级（`✅ Crit` / `✅ Imp` / `✅ Minor`）。
+1. **按根因聚类**：主控阅读所有成功的盲审报告，把**修改同一处逻辑即可同时消除**的发现合并为同一条 Finding ID（如 `R1-1`, `R1-2`），记录每个 reviewer 首轮是否命中及其定级（`🔴 首发·严重` / `🟠 首发·重要` / `⚪ 首发·轻微`）。
 2. **筛选需要核实的漏报项**：只取**边界内、且至少有 1 个模型判为 Critical 或 Important、且未全票命中**的条目（**跳过 Minor 和越界建议**）。
    - 如果全部 Critical / Important 都是全票共识（或本轮零 Critical / Important），跳过 Step 2 直接进入 Step 3。
 3. **为每个有漏报的 reviewer 生成脱敏核实文件**：写入 `$REVIEW_DIR/round-<N>/verify-prompts/<agent>.txt`（只给本轮 Step 1 成功且存在漏报项的 reviewer 写文件；文件名必须严格为 `<agent>.txt`）。
@@ -191,11 +191,12 @@ $RUN_TS verify \
   --timeout-sec 600
 ```
 
-读取 `$REVIEW_DIR/round-<N>/verify-<agent>.md`，将每个未报 reviewer 的核实结果填回该条 Finding 的矩阵：
-- `CONFIRMED` → `🔍 质询确认 (<Severity>)`
-- `REFUTED` → `❌ 反证`
-- `LOW_PRIORITY` → `➖ 低优`
-- 本步异常（429/超时）→ `⚠️ 核实失败 (<status>)`
+读取 `$REVIEW_DIR/round-<N>/verify-<agent>.md`，将每个未报 reviewer 的核实结果填回该条 Finding 的矩阵（统一使用 `阶段·结论` 格式，直观区分「首发 / 质询」与「严重 / 重要 / 轻微 / 驳回」）：
+- `CONFIRMED` → 按 `Suggested Severity` 填 `🔴 质询·严重` / `🟠 质询·重要` / `⚪ 质询·轻微`
+- `REFUTED` → `❌ 质询·驳回`
+- `LOW_PRIORITY` → `⚪ 质询·轻微`
+- 本步异常（429/超时）→ `⚠️ 质询·失败(<status>)`
+- 首轮未报且未触发质询（如 Minor 项）→ `➖ 未发现`
 
 ### Step 3: Host Source-Code Verification & Final Verdict
 
@@ -226,7 +227,7 @@ $RUN_TS verify \
 - 若当前分支已有 PR：用 `gh pr comment <PR_NUMBER> --body-file "$REVIEW_DIR/pr-comment.md"`（跨 fork 仓库按项目要求加 `-R <owner>/<repo>`）一次性发出 **1 条完整评论**；
 - 若尚未开 PR：保存 `$REVIEW_DIR/pr-comment.md` 并在对话汇报中提示，待 `gh pr create` 后立即补发该评论。
 
-#### PR 评论格式（无模型战绩统计表；记录模型/effort 与每轮按根因聚类、共识度降序的明细裁决表）
+#### PR 评论格式（无模型战绩统计表；表格仅放短字段与各 Agent 结论，位置与根因详述放在表格下方逐条列出）
 
 ```markdown
 ## Multi-Agent Review Report
@@ -240,23 +241,32 @@ $RUN_TS verify \
 
 ### Round 1（基线 `<sha>`）
 
-| ID | 区 | 级别 | 位置与根因简述 | <Agent1> | <Agent2> | <Agent3> | 共识 | 主控裁决与处理 |
-|---|---|---|---|---|---|---|---|---|
-| R1-1 | code | Critical | `src/router.rs:142` 零余额池未过滤导致除零 panic | ✅ Crit | ✅ Crit | ✅ Crit | 3/3 | ✅ 认可已修复 (`<commit_sha>`) |
-| R1-2 | code | Critical | `src/state.rs:88` 跨块切换旧缓存未失效 | ✅ Crit | 🔍 质询确认 | ❌ 反证 | 1/3→确认 | ✅ 认可已修复 (`<commit_sha>`) |
-| R1-3 | test | Important | `tests/router.test.ts:45` 缺少零流动性边界断言 | ⚠️ 429 | ✅ Imp | 🔍 质询确认 | 1/2→确认 | ✅ 认可已修复 (`<commit_sha>`) |
-| R1-4 | code | Important | `src/pool.rs:210` 并发写 map 竞态风险 | ❌ 反证 | ❌ 反证 | ✅ Imp | 1/3 | 🚫 Push back：`engine.rs:55` 持有 `&mut self`，无并发路径 |
-| R1-5 | code | Important | `src/feed.rs:301` 重连退避无上限（`origin/main` 既有） | ✅ Imp | ✅ Minor | ➖ 低优 | 2/3 | 📌 既有债不阻塞本 PR，已建 #<issue> |
+| ID | 分类 | <Agent1> | <Agent2> | <Agent3> | 终裁 |
+|---|---|---|---|---|---|
+| R1-1 | 代码 | 🔴 首发·严重 | 🔴 首发·严重 | 🔴 首发·严重 | 已修复 (`<commit_sha>`) |
+| R1-2 | 代码 | 🔴 首发·严重 | 🔴 质询·严重 | ❌ 质询·驳回 | 已修复 (`<commit_sha>`) |
+| R1-3 | 测试 | ⚠️ 缺席(429) | 🟠 首发·重要 | 🟠 质询·重要 | 已修复 (`<commit_sha>`) |
+| R1-4 | 代码 | ❌ 质询·驳回 | ❌ 质询·驳回 | 🟠 首发·重要 | 驳回 |
+| R1-5 | 代码 | 🟠 首发·重要 | ⚪ 首发·轻微 | ⚪ 质询·轻微 | 既有债 (#<issue>) |
+| R1-6 | 代码 | ⚪ 首发·轻微 | ➖ 未发现 | ➖ 未发现 | 备查 |
 
-> 图例：`✅` 首轮独立命中（附原定级）｜`🔍` 首轮未报、去偏见质询确认｜`❌` 质询给出反证｜`➖` 质询判为低优/未报｜`⚠️` 本轮异常缺席
+#### 本轮问题明细
+- **R1-1**（`src/router.rs:142`）：零余额池未过滤导致除零 panic。
+- **R1-2**（`src/state.rs:88`）：跨块切换旧缓存未失效。
+- **R1-3**（`tests/router.test.ts:45`）：缺少零流动性边界断言。
+- **R1-4**（`src/pool.rs:210`）：并发写 map 竞态风险 → **驳回依据**：`engine.rs:55` 持有 `&mut self`，无并发路径。
+- **R1-5**（`src/feed.rs:301`）：重连退避无上限（`origin/main` 既有问题）→ 已建 `#<issue>`，不阻塞本 PR。
+- **R1-6**（`src/pool.rs:12`）：注释残留，不阻塞。
+
+> 级别说明：🔴 **严重**（硬伤必改）｜🟠 **重要**（实质缺陷，应改或给源码铁证驳回）｜⚪ **轻微**（细节建议，不阻塞）
 
 ### Round 2（复审 `<sha>`）
 
-3 个 reviewer 均确认 Round 1 修复到位，无新增 Critical / Important，审查通过。
-（若 Round 2 有新增或残留问题，继续按同结构列出表格。）
+3 个 reviewer 均确认 Round 1 修复到位，无新增严重/重要问题，审查通过。
+（若 Round 2 有新增或残留问题，继续按同结构列出表格与本轮问题明细。）
 
 <details>
-<summary>Push back 与争议项源码证据</summary>
+<summary>驳回与争议项详细源码证据</summary>
 
 - **R1-4** (`src/pool.rs:210`): 调用链 `engine.rs:55` → `pool.rs:210` 全程独占 `&mut self`，且结构体未实现 `Sync`，编译期即排除并发写。
 
