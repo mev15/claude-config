@@ -22,7 +22,9 @@ import {
   parseCliArgs,
   parseCodexOutput,
   parseOpencodeOutput,
+  parseSkillVersion,
   parseTopLevelTomlStrings,
+  readSkillVersion,
   resolveClaudeEffort,
   sanitizePromptArg,
   selectReviewers,
@@ -94,6 +96,36 @@ function runRunnerCli(
     };
   }
 }
+
+test('parseSkillVersion and readSkillVersion parse SKILL.md metadata.version cleanly', (t) => {
+  assert.equal(
+    parseSkillVersion('---\nname: multi-review-loop\nmetadata:\n  version: "1.2.3"\n---\n# Body\nversion: "9.9.9"\n'),
+    '1.2.3',
+  );
+  assert.equal(
+    parseSkillVersion("\uFEFF---\r\nname: demo\r\nmetadata: # meta block\r\n  author: team\r\n  nested:\r\n    version: '8.8.8'\r\n  version: '2.0.1' # release\r\n---\r\n"),
+    '2.0.1',
+  );
+  assert.equal(
+    parseSkillVersion('---\nname: demo\nmetadata:\n  version: 0.9.0-beta.1 # prerelease\n---\n'),
+    '0.9.0-beta.1',
+  );
+  assert.equal(parseSkillVersion('---\nname: demo\nversion: "1.0.0"\n---\n'), '1.0.0');
+  assert.equal(
+    parseSkillVersion('---\nname: demo\nmetadata:\n  nested:\n    version: "9.9.9"\n---\n'),
+    null,
+  );
+  assert.equal(parseSkillVersion('# No frontmatter\nversion: "1.0.0"\n'), null);
+  assert.equal(parseSkillVersion('---\nname: demo\nmetadata:\n  version: ""\n---\n'), null);
+
+  const missingDir = makeTempDir(t, 'mrl-ver-');
+  assert.equal(readSkillVersion(path.join(missingDir, 'SKILL.md')), 'unknown');
+
+  const liveVersion = readSkillVersion();
+  assert.match(liveVersion, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/);
+  const liveSkillMd = fs.readFileSync(path.resolve(SCRIPT_DIR, '..', 'SKILL.md'), 'utf8');
+  assert.equal(parseSkillVersion(liveSkillMd), liveVersion);
+});
 
 test('selectReviewers picks the other 3 agents for every host and requires >=2 successes', () => {
   assert.deepEqual(selectReviewers({ host: 'claude' }), {
@@ -951,12 +983,18 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-fak
   execFileSync('git', ['add', '.'], { cwd: repo, env: baseEnv, stdio: 'ignore' });
   execFileSync('git', ['commit', '-m', 'update'], { cwd: repo, env: baseEnv, stdio: 'ignore' });
 
+  const expectedSkillVersion = readSkillVersion();
+  const detectRes = runRunnerCli(['detect', '--host', 'claude'], { cwd: repo, env: baseEnv });
+  assert.equal(detectRes.exitCode, 0, detectRes.stderr);
+  assert.equal(JSON.parse(detectRes.stdout).skillVersion, expectedSkillVersion);
+
   const prepBoth = runRunnerCli(
     ['prepare', '--review-dir', reviewDir, '--base', 'HEAD~1', '--head', 'HEAD', '--scope', 'both', '--cwd', repo],
     { cwd: repo, env: baseEnv },
   );
   assert.equal(prepBoth.exitCode, 0, prepBoth.stderr);
   const prepJson = JSON.parse(prepBoth.stdout);
+  assert.equal(prepJson.skillVersion, expectedSkillVersion);
   assert.deepEqual(prepJson.copiedCaseDirs, ['cases']);
   assert.ok(fs.existsSync(path.join(reviewDir, 'cases', 'cases', 'case-01.md')));
   const bothDiff = fs.readFileSync(prepJson.diffPath, 'utf8');
@@ -998,6 +1036,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-fak
   );
   assert.equal(r1.exitCode, 0, r1.stderr);
   const r1Json = JSON.parse(r1.stdout);
+  assert.equal(r1Json.skillVersion, expectedSkillVersion);
   assert.equal(r1Json.succeededCount, 3);
   assert.equal(r1Json.partial, false);
   assert.equal(r1Json.sufficient, true);
@@ -1008,6 +1047,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-fak
   assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'blind-agy.md'), 'utf8'), 'Agy finding ok');
   assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'blind-opencode.md'), 'utf8'), 'OpenCode finding ok');
   const diskManifest = JSON.parse(fs.readFileSync(r1Json.manifestPath, 'utf8'));
+  assert.equal(diskManifest.skillVersion, expectedSkillVersion);
   assert.equal(diskManifest.succeededCount, 3);
   const ocRes = diskManifest.results.find((r: { agent: string }) => r.agent === 'opencode');
   assert.equal(ocRes.model, 'fakeprov/fake-oc-model');
@@ -1101,6 +1141,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-fak
   );
   assert.equal(vOk.exitCode, 0, vOk.stderr);
   const vOkJson = JSON.parse(vOk.stdout);
+  assert.equal(vOkJson.skillVersion, expectedSkillVersion);
   assert.deepEqual(vOkJson.requestedReviewers, ['agy', 'opencode']);
   assert.equal(vOkJson.succeededCount, 2);
   assert.equal(vOkJson.failedCount, 0);
@@ -1109,6 +1150,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-fak
   assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'verify-agy.md'), 'utf8'), 'Agy finding ok');
   assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'verify-opencode.md'), 'utf8'), 'OpenCode finding ok');
   const vDisk = JSON.parse(fs.readFileSync(vOkJson.manifestPath, 'utf8'));
+  assert.equal(vDisk.skillVersion, expectedSkillVersion);
   assert.equal(vDisk.succeededCount, 2);
 
   fs.writeFileSync(path.join(verifyPrompts, 'typo.txt'), 'oops');
@@ -1183,6 +1225,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-fak
     { cwd: repo, env: baseEnv, encoding: 'utf8' },
   );
   assert.match(symOut, /Commands:/);
+  assert.ok(symOut.includes(`v${expectedSkillVersion}`), `expected help output to include v${expectedSkillVersion}, got: ${symOut}`);
 
   // 12. Security guards: repoRoot reviewDir, invalid marker, symlinked round-1, and E2BIG isolation
   const prepRepoRoot = runRunnerCli(
