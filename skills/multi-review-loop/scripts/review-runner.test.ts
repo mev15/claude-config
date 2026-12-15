@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,12 +8,15 @@ import { fileURLToPath } from 'node:url';
 import {
   buildGitDiffArgs,
   buildInvocation,
+  buildReviewerEnv,
+  buildTgAlertMessage,
   captureGitSnapshot,
   classifyError,
   detectAgentConfig,
   diffGitSnapshots,
   extractOpencodeModelFromExport,
   formatDuration,
+  formatInlineCode,
   isBwrapUsable,
   isTerminalOpencodeFinishReason,
   parseAgyModelAndEffort,
@@ -23,10 +26,14 @@ import {
   parseCliArgs,
   parseCodexOutput,
   parseOpencodeOutput,
+  parseRepoSlugFromRemoteUrl,
   parseSkillVersion,
   parseTopLevelTomlStrings,
   readSkillVersion,
+  redactSecrets,
   resolveClaudeEffort,
+  resolveTgAlertConfig,
+  sanitizeErrorForDisplay,
   sanitizePromptArg,
   selectReviewers,
   summarizeReviewTiming,
@@ -42,10 +49,20 @@ function cleanTestEnv(overrides?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     if (v === undefined) continue;
     if (k.startsWith('GIT_')) continue;
     if (k.startsWith('FAKE_')) continue;
-    if (k === 'CODEX_HOME' || k === 'ANTHROPIC_MODEL' || k === 'CLAUDE_EFFORT') continue;
+    if (k.startsWith('MULTI_REVIEW_TG_')) continue;
+    if (
+      k === 'CODEX_HOME' ||
+      k === 'ANTHROPIC_MODEL' ||
+      k === 'CLAUDE_EFFORT' ||
+      k === 'TG_SEND_BIN' ||
+      k === 'OPENCODE_CONFIG_CONTENT'
+    ) {
+      continue;
+    }
     env[k] = v;
   }
-  return { ...env, ...overrides };
+  // Keep default tests isolated from real Telegram notifications unless a test explicitly enables it.
+  return { ...env, MULTI_REVIEW_TG_ALERT: '0', ...overrides };
 }
 
 function makeTempDir(t: TestContext, prefix: string): string {
@@ -77,26 +94,22 @@ function runRunnerCli(
   args: string[],
   opts?: { cwd?: string; env?: NodeJS.ProcessEnv },
 ): { exitCode: number; stdout: string; stderr: string } {
-  try {
-    const stdout = execFileSync(
-      process.execPath,
-      ['--experimental-strip-types', '--no-warnings', RUNNER_PATH, ...args],
-      {
-        cwd: opts?.cwd ?? process.cwd(),
-        env: opts?.env ?? cleanTestEnv(),
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-      },
-    );
-    return { exitCode: 0, stdout, stderr: '' };
-  } catch (err) {
-    const e = err as { status?: number; stdout?: string; stderr?: string };
-    return {
-      exitCode: typeof e.status === 'number' ? e.status : 1,
-      stdout: typeof e.stdout === 'string' ? e.stdout : '',
-      stderr: typeof e.stderr === 'string' ? e.stderr : '',
-    };
-  }
+  const res = spawnSync(
+    process.execPath,
+    ['--experimental-strip-types', '--no-warnings', RUNNER_PATH, ...args],
+    {
+      cwd: opts?.cwd ?? process.cwd(),
+      env: opts?.env ?? cleanTestEnv(),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: 16 * 1024 * 1024,
+    },
+  );
+  return {
+    exitCode: typeof res.status === 'number' ? res.status : 1,
+    stdout: typeof res.stdout === 'string' ? res.stdout : '',
+    stderr: typeof res.stderr === 'string' ? res.stderr : '',
+  };
 }
 
 test('parseSkillVersion and readSkillVersion parse SKILL.md metadata.version cleanly', (t) => {
@@ -1411,16 +1424,30 @@ test('summarizeReviewTiming aggregates multi-round blind/verify manifests, numer
     startedAt: '2026-12-15T08:20:00.000Z',
     finishedAt: '2026-12-15T08:19:00.000Z', // skewed backwards -> falls back to max(results) = 1200000
     results: [
-      { agent: 'codex', status: 'ok', durationMs: 30_000 },
-      { agent: 'agy', status: 'timeout', durationMs: 1_200_000 },
-      { agent: 'opencode', status: 'rate_limited', durationMs: 3_200 },
+      { agent: 'codex', status: 'ok', durationMs: 30_000, exitCode: 0, error: null },
+      { agent: 'agy', status: 'timeout', durationMs: 1_200_000, exitCode: null, error: 'Timed out waiting for agy CLI' },
+      {
+        agent: 'opencode',
+        status: 'rate_limited',
+        durationMs: 3_200,
+        exitCode: 1,
+        error: `HTTP 429 quota exceeded with ${'Bearer'} ${'synthetic_tok_123456'}\nplease retry later`,
+      },
     ],
   });
   writeManifest(10, 'verify-manifest.json', {
     phase: 'verify',
     round: 10,
     durationMs: 1_200,
-    results: [{ agent: 'opencode', status: 'error', durationMs: 800 }],
+    results: [
+      {
+        agent: 'opencode',
+        status: 'error',
+        durationMs: 800,
+        exitCode: 1,
+        error: 'Cancelled a request for input this run cannot answer: `Web Search`',
+      },
+    ],
   });
 
   const summary = summarizeReviewTiming(dir);
@@ -1434,13 +1461,55 @@ test('summarizeReviewTiming aggregates multi-round blind/verify manifests, numer
     summary.rounds[0].markdownLine,
     '- **本轮用时**：盲审 `2m15s`（`codex` `1m12s` · `agy` `2m15s` · `opencode` `1m48s`）｜质询 `48s`（`codex` `35s` · `opencode` `48s`）',
   );
+  assert.deepEqual(summary.rounds[0].errors, []);
+  assert.equal(summary.rounds[0].errorsMarkdown, null);
   assert.equal(
     summary.rounds[1].markdownLine,
     '- **本轮用时**：盲审 `1m05s`（`codex` `42s` · `agy` `1m05s` · `opencode` `51s`）',
   );
+  assert.deepEqual(summary.rounds[1].errors, []);
+  assert.equal(summary.rounds[1].errorsMarkdown, null);
   assert.equal(
     summary.rounds[2].markdownLine,
     '- **本轮用时**：盲审 `20m00s`（`codex` `30s` · `agy` `20m00s timeout` · `opencode` `3s 429`）｜质询 `1s`（`opencode` `800ms error`）',
+  );
+
+  // Error details extracted per-round and aggregated across rounds with secret redaction & safe inline code
+  assert.equal(summary.rounds[2].errors.length, 3);
+  assert.equal(summary.errors.length, 3);
+  assert.equal(summary.errors[0].agent, 'agy');
+  assert.equal(summary.errors[0].status, 'timeout');
+  assert.equal(summary.errors[0].exitCode, null);
+  assert.equal(summary.errors[0].error, 'Timed out waiting for agy CLI');
+
+  assert.equal(summary.errors[1].agent, 'opencode');
+  assert.equal(summary.errors[1].status, 'rate_limited');
+  assert.equal(summary.errors[1].exitCode, 1);
+  assert.equal(summary.errors[1].error, 'HTTP 429 quota exceeded with Bearer [REDACTED] please retry later');
+
+  assert.equal(summary.errors[2].phase, 'verify');
+  assert.equal(summary.errors[2].phaseLabel, '质询');
+  assert.equal(summary.errors[2].agent, 'opencode');
+  assert.equal(summary.errors[2].status, 'error');
+  assert.equal(summary.errors[2].error, 'Cancelled a request for input this run cannot answer: `Web Search`');
+
+  assert.equal(
+    summary.rounds[2].errorsMarkdown,
+    [
+      '#### 本轮异常明细',
+      '- **盲审 · `agy`**（`timeout`，用时 `20m00s`）：`Timed out waiting for agy CLI`',
+      '- **盲审 · `opencode`**（`429 (rate_limited)`，用时 `3s`，`exit=1`）：`HTTP 429 quota exceeded with Bearer [REDACTED] please retry later`',
+      '- **质询 · `opencode`**（`error`，用时 `800ms`，`exit=1`）：`` Cancelled a request for input this run cannot answer: `Web Search` ``',
+    ].join('\n'),
+  );
+  assert.equal(
+    summary.errorsMarkdown,
+    [
+      '### 审查异常明细',
+      '- **Round 10 · 盲审 · `agy`**（`timeout`，用时 `20m00s`）：`Timed out waiting for agy CLI`',
+      '- **Round 10 · 盲审 · `opencode`**（`429 (rate_limited)`，用时 `3s`，`exit=1`）：`HTTP 429 quota exceeded with Bearer [REDACTED] please retry later`',
+      '- **Round 10 · 质询 · `opencode`**（`error`，用时 `800ms`，`exit=1`）：`` Cancelled a request for input this run cannot answer: `Web Search` ``',
+    ].join('\n'),
   );
 
   // Total wall clock: (135000+48000) + 65000 + (1200000+1200) = 1449200ms -> 24m09s
@@ -1525,4 +1594,384 @@ test('summarizeReviewTiming fails closed on symlinks, missing manifests, and cor
     }),
   );
   assert.throws(() => summarizeReviewTiming(badDurDir), /invalid top-level durationMs/);
+});
+
+test('error sanitization, secret redaction, inline code escaping, and repo slug parsing handle edge cases', () => {
+  const syntheticBearer = `${'Bearer'} ${'synthetic_tok_999999'}`;
+  const syntheticKey = `${'sk'}-${'testtoken1234567890'}`;
+  assert.equal(redactSecrets(`Authorization: ${syntheticBearer}`), 'Authorization: Bearer [REDACTED]');
+  assert.equal(redactSecrets(`key=${syntheticKey}`), 'key=[REDACTED]');
+  assert.equal(redactSecrets('https://user:pass123@example.com/org/repo.git'), 'https://[REDACTED]@example.com/org/repo.git');
+
+  assert.equal(sanitizeErrorForDisplay(null, 'rate_limited'), 'Rate limited (HTTP 429 / quota exceeded)');
+  assert.equal(sanitizeErrorForDisplay('', 'timeout'), 'Timed out waiting for reviewer CLI');
+  assert.equal(sanitizeErrorForDisplay('  line1\n\tline2  ', 'error'), 'line1 line2');
+  assert.equal(sanitizeErrorForDisplay('a'.repeat(50), 'error', 10), 'aaaaaaaaa…');
+
+  assert.equal(formatInlineCode('plain error'), '`plain error`');
+  assert.equal(formatInlineCode('contains `backticks` here'), '``contains `backticks` here``');
+  assert.equal(formatInlineCode('`leading'), '`` `leading ``');
+
+  assert.equal(parseRepoSlugFromRemoteUrl('https://github.com/octocat/hello-world.git'), 'octocat/hello-world');
+  assert.equal(parseRepoSlugFromRemoteUrl('https://token@github.com/octocat/hello-world.git'), 'octocat/hello-world');
+  assert.equal(parseRepoSlugFromRemoteUrl('git@github.com:octocat/hello-world.git'), 'octocat/hello-world');
+  assert.equal(parseRepoSlugFromRemoteUrl('not-a-url'), null);
+});
+
+test('detectAgentConfig parses opencode model#variant and buildReviewerEnv injects headless websearch fallback safely', (t) => {
+  const fakeHome = makeTempDir(t, 'mrl-oc-cfg-');
+  const ocDir = path.join(fakeHome, '.config', 'opencode');
+  fs.mkdirSync(ocDir, { recursive: true });
+  const ocCfgPath = path.join(ocDir, 'opencode.json');
+
+  // 1. model#variant without top-level variant and without websearch -> extracts variant & injects websearch random
+  fs.writeFileSync(ocCfgPath, JSON.stringify({ model: 'deepseek/deepseek-flash#max' }));
+  const detected = detectAgentConfig('opencode', { homeDir: fakeHome, env: {} });
+  assert.equal(detected.configuredModel, 'deepseek/deepseek-flash');
+  assert.equal(detected.effort, 'max');
+
+  const envInjected = buildReviewerEnv('opencode', ocCfgPath, { PATH: '/usr/bin' });
+  assert.equal(envInjected.OPENCODE_CONFIG_CONTENT, JSON.stringify({ websearch: { provider: 'random' } }));
+
+  // 2. Non-opencode agent -> untouched
+  const envClaude = buildReviewerEnv('claude', ocCfgPath, { PATH: '/usr/bin' });
+  assert.equal(envClaude.OPENCODE_CONFIG_CONTENT, undefined);
+
+  // 3. Explicit websearch: false or provider in opencode.json -> untouched
+  fs.writeFileSync(ocCfgPath, JSON.stringify({ model: 'deepseek/deepseek-flash', variant: 'high', websearch: false }));
+  assert.equal(buildReviewerEnv('opencode', ocCfgPath, { PATH: '/usr/bin' }).OPENCODE_CONFIG_CONTENT, undefined);
+  fs.writeFileSync(ocCfgPath, JSON.stringify({ model: 'deepseek/deepseek-flash', websearch: { provider: 'exa' } }));
+  assert.equal(buildReviewerEnv('opencode', ocCfgPath, { PATH: '/usr/bin' }).OPENCODE_CONFIG_CONTENT, undefined);
+
+  // 4. Caller already supplied OPENCODE_CONFIG_CONTENT -> untouched
+  const preset = { PATH: '/usr/bin', OPENCODE_CONFIG_CONTENT: '{"websearch":false}' };
+  assert.equal(buildReviewerEnv('opencode', path.join(ocDir, 'missing.json'), preset), preset);
+});
+
+test('resolveTgAlertConfig and buildTgAlertMessage cover flags, env toggles, partial/insufficient/mutation cases', () => {
+  assert.deepEqual(resolveTgAlertConfig({}, {}), { enabled: true, bot: null, bin: null });
+  assert.deepEqual(resolveTgAlertConfig({}, { MULTI_REVIEW_TG_ALERT: '0', MULTI_REVIEW_TG_BOT: 'monitor', TG_SEND_BIN: '/opt/tg-send' }), {
+    enabled: false,
+    bot: 'monitor',
+    bin: '/opt/tg-send',
+  });
+  assert.deepEqual(resolveTgAlertConfig({ 'no-tg-alert': true, 'tg-bot': 'claude' }, { MULTI_REVIEW_TG_ALERT: '1' }), {
+    enabled: false,
+    bot: 'claude',
+    bin: null,
+  });
+  assert.deepEqual(resolveTgAlertConfig({ 'tg-alert': 'true', 'tg-bot': 'monitor' }, { MULTI_REVIEW_TG_ALERT: '0' }), {
+    enabled: true,
+    bot: 'monitor',
+    bin: null,
+  });
+
+  const baseResult = (overrides: Record<string, unknown>) => ({
+    agent: 'opencode' as const,
+    status: 'ok' as const,
+    configuredModel: 'm',
+    runtimeModel: 'm',
+    model: 'm',
+    modelSource: 'runtime' as const,
+    effort: 'max',
+    effortSource: 'runtime' as const,
+    sandboxMode: 'os-bwrap-ro' as const,
+    durationMs: 1000,
+    exitCode: 0,
+    timedOut: false,
+    sessionId: null,
+    outputPath: '/tmp/out.md',
+    rawStdoutPath: '/tmp/out.stdout',
+    rawStderrPath: '/tmp/out.stderr',
+    error: null,
+    usage: null,
+    ...overrides,
+  });
+
+  const baseManifest = {
+    skillVersion: '1.2.0',
+    phase: 'review' as const,
+    round: 1,
+    host: 'agy' as const,
+    requestedReviewers: ['claude', 'codex', 'opencode'] as const,
+    minRequiredSuccess: 2,
+    succeededCount: 3,
+    failedCount: 0,
+    partial: false,
+    sufficient: true,
+    osReadOnlySandbox: true,
+    workspaceMutated: false,
+    mutatedFiles: [] as string[],
+    startedAt: '2026-12-15T09:00:00.000Z',
+    finishedAt: '2026-12-15T09:01:00.000Z',
+    durationMs: 60_000,
+    hostConfig: null,
+    results: [baseResult({ agent: 'claude' }), baseResult({ agent: 'codex' }), baseResult({ agent: 'opencode' })],
+  };
+
+  // All ok -> no alert
+  assert.equal(
+    buildTgAlertMessage({
+      manifest: { ...baseManifest, requestedReviewers: [...baseManifest.requestedReviewers] },
+      manifestPath: '/tmp/m/round-1/blind-manifest.json',
+      manifestWriteError: null,
+      repoLabel: 'octocat/demo',
+      branchLabel: 'feat/test',
+    }),
+    null,
+  );
+
+  // Partial 2/3 with 429 -> alert with details
+  const partialMsg = buildTgAlertMessage({
+    manifest: {
+      ...baseManifest,
+      requestedReviewers: [...baseManifest.requestedReviewers],
+      succeededCount: 2,
+      failedCount: 1,
+      partial: true,
+      sufficient: true,
+      results: [
+        baseResult({ agent: 'claude' }),
+        baseResult({ agent: 'codex' }),
+        baseResult({
+          agent: 'opencode',
+          status: 'rate_limited',
+          durationMs: 93_245,
+          exitCode: 1,
+          error: 'HTTP 429 rate limit exceeded',
+        }),
+      ],
+    },
+    manifestPath: '/tmp/m/round-1/blind-manifest.json',
+    manifestWriteError: null,
+    repoLabel: 'octocat/demo',
+    branchLabel: 'feat/test',
+  })!;
+  assert.match(partialMsg, /🚨 \[multi-review-loop 异常报警\]/);
+  assert.match(partialMsg, /仓库: octocat\/demo \(分支: feat\/test\)/);
+  assert.match(partialMsg, /部分降级\(2\/3 成功, 继续执行\)/);
+  assert.match(partialMsg, /opencode \[429 \(rate_limited\)\] \(1m33s, exit=1\): HTTP 429 rate limit exceeded/);
+
+  // Workspace mutated -> exit=3 alert with mutated files
+  const mutMsg = buildTgAlertMessage({
+    manifest: {
+      ...baseManifest,
+      requestedReviewers: [...baseManifest.requestedReviewers],
+      workspaceMutated: true,
+      mutatedFiles: ['src/index.ts'],
+    },
+    manifestPath: '/tmp/m/round-1/blind-manifest.json',
+    manifestWriteError: null,
+    repoLabel: 'octocat/demo',
+    branchLabel: 'feat/test',
+  })!;
+  assert.match(mutMsg, /工作区被改动\(已中止, exit=3\)/);
+  assert.match(mutMsg, /工作区改动: src\/index\.ts/);
+});
+
+test('E2E tg-send alerting fires on 429, timeout, verify error, honors --no-tg-alert/--tg-bot, and never alters exit codes', (t) => {
+  const repo = initTempGitRepo(t);
+  execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/octocat/demo-repo.git'], {
+    cwd: repo,
+    env: cleanTestEnv(),
+    stdio: 'ignore',
+  });
+
+  const fakeHome = makeTempDir(t, 'mrl-tg-home-');
+  const fakeBin = makeTempDir(t, 'mrl-tg-bin-');
+  const reviewDir = makeTempDir(t, 'mrl-tg-review-');
+  const alertLog = path.join(makeTempDir(t, 'mrl-tg-log-'), 'alerts.jsonl');
+  const ocEnvCapture = path.join(makeTempDir(t, 'mrl-tg-ocenv-'), 'oc-env.txt');
+
+  fs.mkdirSync(path.join(fakeHome, '.codex'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.codex', 'config.toml'), 'model = "gpt-5.4"\nmodel_reasoning_effort = "xhigh"\n');
+  fs.mkdirSync(path.join(fakeHome, '.gemini', 'antigravity-cli'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.gemini', 'antigravity-cli', 'settings.json'), JSON.stringify({ model: 'Gemini 3.1 Pro (High)' }));
+  fs.mkdirSync(path.join(fakeHome, '.config', 'opencode'), { recursive: true });
+  // Intentionally omit `websearch` here to verify runner injects headless fallback env
+  fs.writeFileSync(path.join(fakeHome, '.config', 'opencode', 'opencode.json'), JSON.stringify({ model: 'fakeprov/fake-oc-model', variant: 'max' }));
+
+  writeExecutable(
+    path.join(fakeBin, 'codex'),
+    `#!/usr/bin/env bash
+OUT=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then OUT="$2"; shift 2; continue; fi
+  shift
+done
+if [ "\${FAKE_FAIL_CODEX:-}" = "429" ]; then
+  echo "HTTP 429 Too Many Requests: upstream quota exceeded" >&2
+  exit 1
+fi
+printf '%s' "Codex ok" > "$OUT"
+echo '{"type":"thread.started","thread_id":"th-tg"}'
+echo '{"type":"turn.completed","usage":{"input_tokens":5}}'
+`,
+  );
+
+  writeExecutable(
+    path.join(fakeBin, 'agy'),
+    `#!/usr/bin/env bash
+if [ -n "\${FAKE_SLEEP_AGY:-}" ]; then sleep "$FAKE_SLEEP_AGY"; fi
+echo '{"status":"SUCCESS","response":"Agy ok","conversation_id":"agy-tg"}'
+`,
+  );
+
+  writeExecutable(
+    path.join(fakeBin, 'opencode'),
+    `#!/usr/bin/env bash
+if [ "$1" = "session" ] && [ "$2" = "export" ]; then
+  echo '{"messages":[{"type":"assistant","model":{"providerID":"fakeprov","id":"fake-oc-model","variant":"max"}}]}'
+  exit 0
+fi
+printf '%s' "\${OPENCODE_CONFIG_CONTENT:-}" > "${ocEnvCapture}"
+if [ "\${FAKE_FAIL_OPENCODE:-}" = "websearch" ]; then
+  echo '{"type":"error","sessionID":"ses_tg","error":{"type":"unknown","message":"Cancelled a request for input this run cannot answer: Web Search"}}'
+  exit 1
+fi
+echo '{"type":"step_start","sessionID":"ses_tg"}'
+echo '{"type":"text","sessionID":"ses_tg","part":{"text":"OpenCode ok"}}'
+echo '{"type":"step_finish","sessionID":"ses_tg","part":{"reason":"stop","tokens":{"output":5}}}'
+`,
+  );
+
+  const mockTgSend = path.join(fakeBin, 'tg-send');
+  writeExecutable(
+    mockTgSend,
+    `#!/usr/bin/env node
+const fs = require('node:fs');
+if (process.env.FAKE_TG_FAIL === '1') {
+  console.error('simulated telegram network error');
+  process.exit(1);
+}
+fs.appendFileSync(${JSON.stringify(alertLog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+`,
+  );
+
+  const envWithTg = cleanTestEnv({
+    HOME: fakeHome,
+    PATH: `${fakeBin}:${process.env.PATH ?? ''}`,
+    MULTI_REVIEW_TG_ALERT: '1',
+    TG_SEND_BIN: mockTgSend,
+  });
+  const sandboxFallbackArgs = isBwrapUsable() ? [] : ['--allow-unsafe-readonly'];
+
+  // Initialize session marker via prepare before writing prompt into reviewDir
+  const prep = runRunnerCli(
+    ['prepare', '--review-dir', reviewDir, '--base', 'HEAD', '--head', 'HEAD', '--cwd', repo],
+    { cwd: repo, env: envWithTg },
+  );
+  assert.equal(prep.exitCode, 0, prep.stderr);
+
+  const promptPath = path.join(reviewDir, 'prompt.txt');
+  fs.writeFileSync(promptPath, 'Review prompt for tg alert tests');
+
+  // 1. All 3/3 ok -> zero TG alerts, and opencode received headless websearch fallback env
+  const rOk = runRunnerCli(
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '1', '--prompt-file', promptPath, '--cwd', repo, ...sandboxFallbackArgs],
+    { cwd: repo, env: envWithTg },
+  );
+  assert.equal(rOk.exitCode, 0, rOk.stderr);
+  assert.equal(fs.existsSync(alertLog), false);
+  assert.equal(fs.readFileSync(ocEnvCapture, 'utf8'), JSON.stringify({ websearch: { provider: 'random' } }));
+
+  // 2. Partial 2/3 (codex 429) -> exit 0, default bot alert sent with 429 + repo slug + error detail
+  const r429 = runRunnerCli(
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '2', '--prompt-file', promptPath, '--cwd', repo, ...sandboxFallbackArgs],
+    { cwd: repo, env: { ...envWithTg, FAKE_FAIL_CODEX: '429' } },
+  );
+  assert.equal(r429.exitCode, 0, r429.stderr);
+  assert.equal(JSON.parse(r429.stdout).partial, true);
+  let logged = fs.readFileSync(alertLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]);
+  assert.equal(logged.length, 1);
+  assert.equal(logged[0].length, 1); // default bot: no `-b` flag
+  assert.match(logged[0][0], /🚨 \[multi-review-loop 异常报警\]/);
+  assert.match(logged[0][0], /仓库: octocat\/demo-repo \(分支: main\)/);
+  assert.match(logged[0][0], /Round 2 盲审/);
+  assert.match(logged[0][0], /codex \[429 \(rate_limited\)\]/);
+  assert.match(logged[0][0], /upstream quota exceeded/);
+
+  // 3. Timeout blocking run (exit 2) + --tg-bot monitor -> alert passes `-b monitor`
+  const rTimeout = runRunnerCli(
+    [
+      'review',
+      '--reviewers',
+      'codex,agy',
+      '--review-dir',
+      reviewDir,
+      '--round',
+      '3',
+      '--prompt-file',
+      promptPath,
+      '--timeout-sec',
+      '1',
+      '--tg-bot',
+      'monitor',
+      '--cwd',
+      repo,
+      ...sandboxFallbackArgs,
+    ],
+    { cwd: repo, env: { ...envWithTg, FAKE_SLEEP_AGY: '10' } },
+  );
+  assert.equal(rTimeout.exitCode, 2);
+  logged = fs.readFileSync(alertLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]);
+  assert.equal(logged.length, 2);
+  assert.equal(logged[1][0], '-b');
+  assert.equal(logged[1][1], 'monitor');
+  assert.match(logged[1][2], /阻断中止\(1\/2 成功/);
+  assert.match(logged[1][2], /agy \[timeout\]/);
+
+  // 4. --no-tg-alert suppresses alert even on error
+  const rMuted = runRunnerCli(
+    [
+      'review',
+      '--host',
+      'claude',
+      '--review-dir',
+      reviewDir,
+      '--round',
+      '4',
+      '--prompt-file',
+      promptPath,
+      '--no-tg-alert',
+      '--cwd',
+      repo,
+      ...sandboxFallbackArgs,
+    ],
+    { cwd: repo, env: { ...envWithTg, FAKE_FAIL_OPENCODE: 'websearch' } },
+  );
+  assert.equal(rMuted.exitCode, 0, rMuted.stderr);
+  logged = fs.readFileSync(alertLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]);
+  assert.equal(logged.length, 2);
+
+  // 5. Failing tg-send binary must NOT change runner exit code or corrupt JSON stdout
+  const rTgFail = runRunnerCli(
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '5', '--prompt-file', promptPath, '--cwd', repo, ...sandboxFallbackArgs],
+    { cwd: repo, env: { ...envWithTg, FAKE_FAIL_OPENCODE: 'websearch', FAKE_TG_FAIL: '1' } },
+  );
+  assert.equal(rTgFail.exitCode, 0);
+  assert.match(rTgFail.stderr, /WARNING: Failed to send Telegram alert/);
+  assert.equal(JSON.parse(rTgFail.stdout).failedCount, 1);
+
+  // 6. verify phase failure triggers TG alert with 质询 label, and timing surfaces exact error markdown
+  const vPrompts = path.join(reviewDir, 'vprompts');
+  fs.mkdirSync(vPrompts, { recursive: true });
+  fs.writeFileSync(path.join(vPrompts, 'opencode.txt'), 'Verify item');
+  const vFail = runRunnerCli(
+    ['verify', '--host', 'claude', '--review-dir', reviewDir, '--round', '2', '--prompts-dir', vPrompts, '--cwd', repo, ...sandboxFallbackArgs],
+    { cwd: repo, env: { ...envWithTg, FAKE_FAIL_OPENCODE: 'websearch' } },
+  );
+  assert.equal(vFail.exitCode, 2);
+  logged = fs.readFileSync(alertLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]);
+  assert.equal(logged.length, 3);
+  assert.match(logged[2][0], /Round 2 质询/);
+  assert.match(logged[2][0], /Cancelled a request for input this run cannot answer: Web Search/);
+
+  const timingOut = JSON.parse(runRunnerCli(['timing', '--review-dir', reviewDir], { cwd: repo, env: envWithTg }).stdout);
+  const round2 = timingOut.rounds.find((r: { round: number }) => r.round === 2);
+  assert.ok(round2.errorsMarkdown);
+  assert.match(round2.errorsMarkdown, /盲审 · `codex`/);
+  assert.match(round2.errorsMarkdown, /upstream quota exceeded/);
+  assert.match(round2.errorsMarkdown, /质询 · `opencode`/);
+  assert.match(round2.errorsMarkdown, /Cancelled a request for input this run cannot answer: Web Search/);
 });

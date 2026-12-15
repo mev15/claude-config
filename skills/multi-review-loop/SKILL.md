@@ -2,7 +2,7 @@
 name: multi-review-loop
 description: "Use when code and/or tests are ready for independent multi-agent blind review. Automatically picks the other 3 external agents (from Claude/Codex/AGY/OpenCode) to blind-review in parallel, de-biased cross-checks missed Critical/Important findings, fixes in a loop, and posts one consolidated round-by-round PR comment. Triggers on 'multi review', '多模型 review', '多 agent review', '会审', '/multi-review-loop'."
 metadata:
-  version: "1.1.0"
+  version: "1.2.0"
 ---
 
 # Multi-Review Loop
@@ -20,9 +20,10 @@ metadata:
    - Linux 主机存在可用 `bwrap` 时，runner 自动用 `bwrap --ro-bind` 将目标仓库根目录、`.git` common dir 及 `$REVIEW_DIR` 内核级只读挂载包裹 `claude` / `agy` / `opencode`（并对 `opencode` 注入 `--standalone` 防止工具调用逃逸至宿主机后台守护进程）；
    - 无 `bwrap` 环境（如 macOS 或嵌套沙箱）下，`codex` 与 `claude` 继续以 CLI 只读约束运行，而 `agy` / `opencode` 默认 fail-closed 标记为 `unavailable` 并按最低成功数门禁处理（仅当用户明确传入 `--allow-unsafe-readonly` 时才放行）；
    - 所有平台均由 runner 在前后对 git 仓库身份、`HEAD` 与工作区文件哈希做强快照校验（fail-closed），任何变动立即以退出码 `3` 报错中止；`prepare` 会通过 `.multi-review-session.json` 标识校验目录归属，拒绝在仓库根目录或非空外部目录执行破坏性清理。
-4. **容错底线（至少 2 个成功）**：
-   - 多模型审查时，若 1 个 reviewer 遇 429 / 超时 / 异常，**本轮先用其余 2 个成功模型继续**，并在 PR 评论对应列明确标注 `⚠️ <原因>`；
-   - 若成功数 `< 2`（只剩 1 个或 0 个），runner 返回退出码 `2`，**立即报错中止并汇报用户**（绝不静默降级或用内部代理顶替），除非本次明确指定了单模型审查（`--reviewers <one>`）。
+4. **容错底线（至少 2 个成功）与异常可观测**：
+   - 多模型审查时，若 1 个 reviewer 遇 429 / 超时 / 异常，**本轮先用其余 2 个成功模型继续**，并在 PR 评论对应列明确标注 `⚠️ <原因>` 且在「本轮异常明细」中如实写明具体错误原因；
+   - 若成功数 `< 2`（只剩 1 个或 0 个），runner 返回退出码 `2`，**立即报错中止并汇报用户**（绝不静默降级或用内部代理顶替），除非本次明确指定了单模型审查（`--reviewers <one>`）；
+   - `review` / `verify` 只要出现任何 reviewer 异常（429 / 超时 / error）或工作区改动，runner 会自动调用本机 `tg-send`（默认 bot）发出报警通知（`tg-send` 缺失或发送失败只打 stderr 警告，不阻断审查；可用 `--no-tg-alert` 或 `MULTI_REVIEW_TG_ALERT=0` 关闭，用 `--tg-bot <name>` 切换 bot）。
 5. **默认每轮联合审（`scope=both`）**：
    - 默认每轮同时审查源码与测试，报告拆分为 `Test` 与 `Code` 两区；修复时主控内部遵循「先补/修测试 → 再修源码」，**严禁为让测试通过而放宽断言迁就错代码**。
    - 纯 TDD 阶段（仅写了测试与 case 文档、尚未写实现）或用户明确要求时，使用 `--scope test`（只允许改测试，禁止改源码或跑测试）或 `--scope code`（只允许改源码，禁止改测试）。
@@ -155,7 +156,7 @@ $RUN_TS review \
 
 检查退出码与输出的 `blind-manifest.json`：
 - 退出码 `0` 且 `partial: false`：3/3 全部成功，继续 Step 2。
-- 退出码 `0` 且 `partial: true`：2/3 成功（1 个 429/超时/异常），**本轮先用其余 2 个继续**，记住缺席模型及状态写入 PR 评论表。
+- 退出码 `0` 且 `partial: true`：2/3 成功（1 个 429/超时/异常），**本轮先用其余 2 个继续**（runner 已自动触发 `tg-send` 报警），并在 PR 评论同时写入缺席状态与 `timing` 提取的具体错误原因。
 - 退出码 `2`：有效 reviewer `< 2`（多模型模式下），**立即停止并向用户报错汇报**，附上 `blind-manifest.json` 中的具体错误原因。
 - 退出码 `3`：检测到工作区文件被改动，**立即停止并向用户汇报 `mutatedFiles`**。
 
@@ -242,7 +243,7 @@ $RUN_TS timing --review-dir "$REVIEW_DIR"
 再将 **Round 1 ~ Round N 的全部明细、用时与裁决**合并生成 `$REVIEW_DIR/pr-comment.md`，并在对话中直接展示，同时：
 - 若当前分支已有 PR：用 `gh pr comment <PR_NUMBER> --body-file "$REVIEW_DIR/pr-comment.md"`（跨 fork 仓库按项目要求加 `-R <owner>/<repo>`）一次性发出 **1 条完整评论**；
 - 若尚未开 PR：保存 `$REVIEW_DIR/pr-comment.md` 并在对话汇报中提示，待 `gh pr create` 后立即补发该评论。
-- **版本号与用时来源**：评论顶部的 `Skill 版本`（`skillVersion`）、`审查用时`（`timing` 输出的 `summaryLine`）以及每轮标题下的 `本轮用时`（对应 `rounds[].markdownLine`，异常步自动附带 `429` / `timeout` / `error` 标记）必须从 runner 输出原样抄录，严禁手写或自行换算毫秒，方便后续按版本与耗时评估各 Agent 表现。
+- **版本号、用时与异常明细来源**：评论顶部的 `Skill 版本`（`skillVersion`）、`审查用时`（`timing` 输出的 `summaryLine`）以及每轮标题下的 `本轮用时`（对应 `rounds[].markdownLine`，异常步自动附带 `429` / `timeout` / `error` 标记）必须从 runner 输出原样抄录，严禁手写或自行换算毫秒。**凡某轮存在异常（`rounds[].errorsMarkdown` 非空），必须紧跟该轮 `本轮用时` 原样贴出 `rounds[].errorsMarkdown`（逐条说明异常 Agent、状态、耗时、退出码及具体 error 文本），严禁只标 `⚠️ error` / `⚠️ 429` / `⚠️ timeout` 而不交代具体原因。**
 
 #### PR 评论格式（无模型战绩统计表；表格仅放短字段与各 Agent 结论，位置与根因详述放在表格下方逐条列出）
 
@@ -260,7 +261,11 @@ $RUN_TS timing --review-dir "$REVIEW_DIR"
 
 ### Round 1（基线 `<sha>`）
 
-- **本轮用时**：盲审 `2m15s`（`<agent1>` `1m12s` · `<agent2>` `2m15s` · `<agent3>` `1m48s`）｜质询 `48s`（`<agent1>` `35s` · `<agent3>` `48s`）
+- **本轮用时**：盲审 `2m15s`（`<agent1>` `1m12s 429` · `<agent2>` `2m15s` · `<agent3>` `1m48s`）｜质询 `48s`（`<agent2>` `35s` · `<agent3>` `48s`）
+
+#### 本轮异常明细
+（仅本轮 `rounds[].errorsMarkdown` 非空时原样粘贴；全成功时省略本小节）
+- **盲审 · `<agent1>`**（`429 (rate_limited)`，用时 `1m12s`，`exit=1`）：`HTTP 429 Too Many Requests: quota exceeded`
 
 | ID | 分类 | <Agent1> | <Agent2> | <Agent3> | 终裁 |
 |---|---|---|---|---|---|
@@ -317,7 +322,7 @@ $RUN_TS timing --review-dir "$REVIEW_DIR"
 
 | 问题 | 处理 |
 |---|---|
-| 1 个 reviewer 遇 429 / 超时 | runner 返回退出码 `0` 且 `partial: true`，本轮先用其余 2 个继续，在 PR 评论对应列注明 `⚠️ 429` / `⚠️ timeout`；`claude` 已采用 `stream-json` 实时落盘，可在 `raw/blind-claude.stdout` 直接排查超时进度 |
+| 1 个 reviewer 遇 429 / 超时 / 异常 | runner 返回退出码 `0` 且 `partial: true`，自动通过 `tg-send`（默认 bot）发送报警；本轮先用其余 2 个继续，并在 PR 评论同时标注 `⚠️ 429` / `⚠️ timeout` / `⚠️ error` 与 `timing` 产出的 `rounds[].errorsMarkdown` 具体错误原因；`claude` 已采用 `stream-json` 实时落盘，可在 `raw/blind-claude.stdout` 直接排查超时进度 |
 | 有效 reviewer 仅剩 1 个或 0 个 | runner 返回退出码 `2`，立即停止并汇报用户具体失败原因（不降级替代） |
 | 检测到工作区文件被改动 | runner 返回退出码 `3`，立即停止，检查 `git diff` 与 `mutatedFiles` 汇报用户 |
 | `opencode` 报 401 或走错模型 | 检查 `~/.config/opencode/opencode.json` 中的默认 `model` 与凭证配置；runner 始终尊重各 CLI 自身默认配置 |
