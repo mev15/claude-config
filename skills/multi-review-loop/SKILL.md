@@ -24,7 +24,7 @@ description: "Use when code and/or tests are ready for independent multi-agent b
 5. **默认每轮联合审（`scope=both`）**：
    - 默认每轮同时审查源码与测试，报告拆分为 `Test` 与 `Code` 两区；修复时主控内部遵循「先补/修测试 → 再修源码」，**严禁为让测试通过而放宽断言迁就错代码**。
    - 纯 TDD 阶段（仅写了测试与 case 文档、尚未写实现）或用户明确要求时，使用 `--scope test`（只允许改测试，禁止改源码或跑测试）或 `--scope code`（只允许改源码，禁止改测试）。
-6. **主控独立取证，绝不盲从**：对每条发现（无论共识还是独报），主控必须回到源码与调用链核实真伪、区分「本次新引入」与「`origin/main` 既有债」（既有债另建 issue，不阻塞当前 PR）、核查 Important 的真实触发路径与频次。
+6. **主控独立取证，绝不盲从（生产频次门禁 + 反过度补丁）**：对每条发现（无论共识还是独报），主控必须回到源码与调用链核实真伪、区分「本次新引入」与「`origin/main` 既有债」（既有债另建 issue，不阻塞当前 PR）、核查 `Important` 在真实生产入口与运行环境下的可达性与发生频次；对仅靠人工 harness 构造的非生产理论极端窗口，直接驳回或降级备查，严禁为迎合单一 reviewer 反复叠加复杂状态机导致“补丁套补丁”。
 
 ## Runner Location
 
@@ -104,8 +104,15 @@ $RUN_TS prepare \
 - **Origin**: new（本次 diff 引入）| pre-existing（base 分支既有问题）
 - **Location**: `path/to/file:line`
 - **Root Cause**: 一句话说明根因
-- **Trigger & Evidence**: 具体触发路径、边界条件或反例（禁止无依据臆测；必要时直接读取仓库源码核对调用方与不变量）
+- **Trigger & Evidence**: 真实调用入口、触发条件、预估生产发生频次及源码/反例证据（禁止无依据臆测；必要时直接读取仓库源码核对调用方与不变量）
 - **Suggested Fix**: 简明修复方向
+
+定级硬标准（严格执行，禁止将理论极端窗口抬级为 Important）：
+- **Critical**：真实生产主路径可触发的崩溃、数据损坏、资金/状态不可逆错乱、服务停摆或安全漏洞。
+- **Important**：必须**同时满足**以下两条——(1) 实质性功能/数据/资源持续泄漏缺陷，或导致核心回归失效的关键测试假阳性；(2) **在仓库真实生产调用路径与运行环境下可达**，且在 `Trigger & Evidence` 中写明真实生产入口及发生频次。以下情形**不得定级为 Important，必须降为 Minor**（或省略）：
+  - 仅靠自定义测试 harness 构造出仓库实际不存在的用法（例如生产明确为单实例或仅退出时释放，却假设共享连接多实例并发交错或毫秒级反复启停）；
+  - 依赖本仓库实际不使用的回退实现或极罕见多重叠加窗口（如连续异常数千次叠加）。
+- **Minor**：低频理论极端窗口、可维护性建议或次要测试增强，不阻塞合并。
 
 审查维度：
 - [Test 区] 对照源码变更与 case 文档：核心分支/边界/错误路径是否覆盖、断言是否精确测到真实行为而非 mock、测试隔离性
@@ -127,13 +134,13 @@ $RUN_TS prepare \
 
 本轮复审任务（严格聚焦）：
 1. 逐项验证上轮已修复的问题是否修复到位；
-2. 检查这些修复本身是否引入了新的回归、边界漏洞或测试缺口；
-3. 若发现此前未暴露的真实 Critical / Important 问题，按相同字段格式报告；不要为了凑数提出新的主观风格或过度重构建议。
+2. 检查这些修复本身是否引入了新的回归、边界漏洞或关键测试假阳性；
+3. 若发现此前未暴露的真实 Critical / Important 问题，按相同字段格式报告；**严守 Round 1 定级硬标准**——`Important` 必须真实生产调用路径可达且附生产触发前提/频次，仅靠自定义 harness 构造的非生产假设或极罕见叠加窗口必须降为 `Minor`（不要为了凑数提出主观风格、过度重构或理论多实例假设）。
 
 输出格式同 Round 1（分为 `## Test Findings` 与 `## Code Findings`，每项含 ID / Severity / Origin / Location / Root Cause / Trigger & Evidence / Suggested Fix）。
 ```
 
-执行并发盲审（所有 3 个外部 reviewer 并发跑，默认单模型 600s 超时）：
+执行并发盲审（所有 3 个外部 reviewer 并发跑，默认单模型 1200s 超时）：
 
 ```bash
 $RUN_TS review \
@@ -141,7 +148,7 @@ $RUN_TS review \
   --review-dir "$REVIEW_DIR" \
   --round <N> \
   --prompt-file "$REVIEW_DIR/round-<N>/prompt-blind.txt" \
-  --timeout-sec 600
+  --timeout-sec 1200
 ```
 
 检查退出码与输出的 `blind-manifest.json`：
@@ -165,7 +172,7 @@ $RUN_TS review \
 
 ```text
 请以只读方式回到仓库源码，逐条独立核实以下假设是否成立（严禁修改任何文件）。
-不要臆测，必须结合调用链、类型约束与上下文源码给出结论。
+不要臆测，必须结合**仓库真实生产调用入口、实际运行环境与类型约束**给出结论：既要核实逻辑是否存在，也要核实生产路径是否可达及发生频次。
 
 待核实清单：
 1. [ID: R1-2] 位置：`src/state.rs:80-110`
@@ -175,9 +182,9 @@ $RUN_TS review \
 
 对每一条请严格按以下格式回复：
 - **ID**: R1-2
-- **Verdict**: `CONFIRMED`（确认成立，应修复）| `REFUTED`（不成立，给出反证）| `LOW_PRIORITY`（成立但属 Minor/理论极端情况）
+- **Verdict**: `CONFIRMED`（真实生产路径可达且具实质影响，应修复）| `REFUTED`（不成立，给出反证）| `LOW_PRIORITY`（逻辑成立但属 Minor / 脱离真实生产调用路径或仅极罕见理论窗口）
 - **Suggested Severity**: Critical | Important | Minor | N/A
-- **Evidence**: 必须引用具体源码 `file:line` 及调用链分析
+- **Evidence**: 必须引用具体源码 `file:line`、真实调用入口及发生频次分析
 ```
 
 执行 1 轮并发核实（仅 1 次，不打多轮辩论赛）：
@@ -188,7 +195,7 @@ $RUN_TS verify \
   --review-dir "$REVIEW_DIR" \
   --round <N> \
   --prompts-dir "$REVIEW_DIR/round-<N>/verify-prompts" \
-  --timeout-sec 600
+  --timeout-sec 1200
 ```
 
 读取 `$REVIEW_DIR/round-<N>/verify-<agent>.md`，将每个未报 reviewer 的核实结果填回该条 Finding 的矩阵（统一使用「阶段 emoji + 级别文字」格式）：
@@ -200,15 +207,16 @@ $RUN_TS verify \
 
 ### Step 3: Host Source-Code Verification & Final Verdict
 
-主控拿齐「Step 1 首轮报告 + Step 2 全员核实意见」后，**必须亲自回源码取证**，逐条拍板：
+主控拿齐「Step 1 首轮报告 + Step 2 全员核实意见」后，**必须亲自回源码取证**，按以下门禁逐条拍板：
 
-1. **共识命中（≥2 模型首轮命中，或首轮 + 质询确认 ≥2）**：高置信度优先处理；仍需核对 `git blame` / `origin/main` 归属。
+1. **共识命中（≥2 模型首轮命中，或首轮 + 质询确认 ≥2）**：高置信度优先处理；仍须核对 `git blame` / `origin/main` 归属以及**真实生产调用路径与运行环境**——若双方仅在脱离生产用法的理论假设下确认，主控仍应降级为轻微（备查）而非盲目加复杂补丁。
 2. **单模型独报（核实后仍仅 1 模型坚持）**：主控读源码与调用链核查：
-   - 确认为真问题（尤其真实逻辑错/崩溃/关键测试缺口）→ **认可修复**；
-   - 源码铁证不成立、或 Important 属生产中不可能发生的理论极端窗口 → **Push back**（记明源码 `file:line` 铁证）；
+   - 确认为真实生产路径可达的实质缺陷（逻辑错/崩溃/数据损坏/资源持续泄漏/关键测试假阳性）→ **认可修复**；
+   - 源码铁证不成立、或 `Important` 脱离仓库真实调用入口（如生产明确单实例却假设多实例并发、仅依赖不使用的回退实现或极罕见叠加窗口）→ **驳回或降级备查**（记明源码 `file:line` 与生产调用链依据）；
    - 确认是 `origin/main` 既有问题 → **另建独立 issue**，不阻塞当前 PR。
-3. **Minor 与越界建议**：不阻塞当前轮次，记录备查并在汇总中列出。
-4. **争议项（主控拿不准或涉及重大业务取舍）**：暂停并与用户讨论决定，不要擅自妥协。
+3. **反过度补丁原则（保持简单）**：修复须直击核心问题并保持最小侵入度。**严禁为了消掉单个 reviewer 基于自定义 harness 构造的非生产理论挑刺，而在核心路径反复叠加复杂状态机/缓存表/兜底定时器**——这类过度补丁不仅拉高维护成本，还会在下一轮复审中引发真实交互回归（“补丁套补丁”）。
+4. **Minor 与越界建议**：不阻塞当前轮次，记录备查并在汇总中列出。
+5. **争议项（主控拿不准或涉及重大业务取舍）**：暂停并与用户讨论决定，不要擅自妥协。
 
 ### Step 4: Fix, Commit & Enter Round N+1
 
@@ -294,7 +302,7 @@ $RUN_TS verify \
 
 | 问题 | 处理 |
 |---|---|
-| 1 个 reviewer 遇 429 / 超时 | runner 返回退出码 `0` 且 `partial: true`，本轮先用其余 2 个继续，在 PR 评论对应列注明 `⚠️ 429` / `⚠️ timeout` |
+| 1 个 reviewer 遇 429 / 超时 | runner 返回退出码 `0` 且 `partial: true`，本轮先用其余 2 个继续，在 PR 评论对应列注明 `⚠️ 429` / `⚠️ timeout`；`claude` 已采用 `stream-json` 实时落盘，可在 `raw/blind-claude.stdout` 直接排查超时进度 |
 | 有效 reviewer 仅剩 1 个或 0 个 | runner 返回退出码 `2`，立即停止并汇报用户具体失败原因（不降级替代） |
 | 检测到工作区文件被改动 | runner 返回退出码 `3`，立即停止，检查 `git diff` 与 `mutatedFiles` 汇报用户 |
 | `opencode` 报 401 或走错模型 | 检查 `~/.config/opencode/opencode.json` 中的默认 `model` 与凭证配置；runner 始终尊重各 CLI 自身默认配置 |
