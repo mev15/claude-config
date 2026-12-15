@@ -154,7 +154,7 @@ $RUN_TS review \
 
 ### Step 2: Root-Cause Clustering & De-biased Cross-Verification
 
-1. **按根因聚类**：主控阅读所有成功的盲审报告，把**修改同一处逻辑即可同时消除**的发现合并为同一条 Finding ID（如 `R1-1`, `R1-2`），记录每个 reviewer 首轮是否命中及其定级（`🔴 首发·严重` / `🟠 首发·重要` / `⚪ 首发·轻微`）。
+1. **按根因聚类**：主控阅读所有成功的盲审报告，把**修改同一处逻辑即可同时消除**的发现合并为同一条 Finding ID（如 `R1-1`, `R1-2`），记录每个 reviewer 首轮是否命中及其定级（`🎯 严重` / `🎯 重要` / `🎯 轻微`）。
 2. **筛选需要核实的漏报项**：只取**边界内、且至少有 1 个模型判为 Critical 或 Important、且未全票命中**的条目（**跳过 Minor 和越界建议**）。
    - 如果全部 Critical / Important 都是全票共识（或本轮零 Critical / Important），跳过 Step 2 直接进入 Step 3。
 3. **为每个有漏报的 reviewer 生成脱敏核实文件**：写入 `$REVIEW_DIR/round-<N>/verify-prompts/<agent>.txt`（只给本轮 Step 1 成功且存在漏报项的 reviewer 写文件；文件名必须严格为 `<agent>.txt`）。
@@ -191,11 +191,11 @@ $RUN_TS verify \
   --timeout-sec 600
 ```
 
-读取 `$REVIEW_DIR/round-<N>/verify-<agent>.md`，将每个未报 reviewer 的核实结果填回该条 Finding 的矩阵（统一使用 `阶段·结论` 格式，直观区分「首发 / 质询」与「严重 / 重要 / 轻微 / 驳回」）：
-- `CONFIRMED` → 按 `Suggested Severity` 填 `🔴 质询·严重` / `🟠 质询·重要` / `⚪ 质询·轻微`
-- `REFUTED` → `❌ 质询·驳回`
-- `LOW_PRIORITY` → `⚪ 质询·轻微`
-- 本步异常（429/超时）→ `⚠️ 质询·失败(<status>)`
+读取 `$REVIEW_DIR/round-<N>/verify-<agent>.md`，将每个未报 reviewer 的核实结果填回该条 Finding 的矩阵（统一使用「阶段 emoji + 级别文字」格式）：
+- `CONFIRMED` → 按 `Suggested Severity` 填 `🔍 严重` / `🔍 重要` / `🔍 轻微`
+- `REFUTED` → `🔍 ❌`
+- `LOW_PRIORITY` → `🔍 轻微`
+- 本步异常（429/超时）→ `⚠️ 质询失败(<status>)`
 - 首轮未报且未触发质询（如 Minor 项）→ `➖ 未发现`
 
 ### Step 3: Host Source-Code Verification & Final Verdict
@@ -243,12 +243,12 @@ $RUN_TS verify \
 
 | ID | 分类 | <Agent1> | <Agent2> | <Agent3> | 终裁 |
 |---|---|---|---|---|---|
-| R1-1 | 代码 | 🔴 首发·严重 | 🔴 首发·严重 | 🔴 首发·严重 | 已修复 (`<commit_sha>`) |
-| R1-2 | 代码 | 🔴 首发·严重 | 🔴 质询·严重 | ❌ 质询·驳回 | 已修复 (`<commit_sha>`) |
-| R1-3 | 测试 | ⚠️ 缺席(429) | 🟠 首发·重要 | 🟠 质询·重要 | 已修复 (`<commit_sha>`) |
-| R1-4 | 代码 | ❌ 质询·驳回 | ❌ 质询·驳回 | 🟠 首发·重要 | 驳回 |
-| R1-5 | 代码 | 🟠 首发·重要 | ⚪ 首发·轻微 | ⚪ 质询·轻微 | 既有债 (#<issue>) |
-| R1-6 | 代码 | ⚪ 首发·轻微 | ➖ 未发现 | ➖ 未发现 | 备查 |
+| R1-1 | 代码 | 🎯 严重 | 🎯 严重 | 🎯 严重 | 已修复 (`<commit_sha>`) |
+| R1-2 | 代码 | 🎯 严重 | 🔍 严重 | 🔍 ❌ | 已修复 (`<commit_sha>`) |
+| R1-3 | 测试 | ⚠️ 429 | 🎯 重要 | 🔍 重要 | 已修复 (`<commit_sha>`) |
+| R1-4 | 代码 | 🔍 ❌ | 🔍 ❌ | 🎯 重要 | 驳回 |
+| R1-5 | 代码 | 🎯 重要 | 🎯 轻微 | 🔍 轻微 | 既有债 (#<issue>) |
+| R1-6 | 代码 | 🎯 轻微 | ➖ 未发现 | ➖ 未发现 | 备查 |
 
 #### 本轮问题明细
 - **R1-1**（`src/router.rs:142`）：零余额池未过滤导致除零 panic。
@@ -258,7 +258,8 @@ $RUN_TS verify \
 - **R1-5**（`src/feed.rs:301`）：重连退避无上限（`origin/main` 既有问题）→ 已建 `#<issue>`，不阻塞本 PR。
 - **R1-6**（`src/pool.rs:12`）：注释残留，不阻塞。
 
-> 级别说明：🔴 **严重**（硬伤必改）｜🟠 **重要**（实质缺陷，应改或给源码铁证驳回）｜⚪ **轻微**（细节建议，不阻塞）
+> 阶段：`🎯` 首发盲审｜`🔍` 质询核实｜`➖` 未发现｜`⚠️` 缺席  
+> 级别：**严重**（硬伤必改）｜**重要**（实质缺陷，应改或给源码铁证驳回）｜**轻微**（细节建议，不阻塞）｜`❌` 驳回（反证不成立）
 
 ### Round 2（复审 `<sha>`）
 
