@@ -109,7 +109,7 @@ export interface GitWorkspaceSnapshot {
 }
 
 const SESSION_MARKER_FILE = '.multi-review-session.json';
-const DEFAULT_TIMEOUT_SEC = 600;
+const DEFAULT_TIMEOUT_SEC = 1200;
 const KILL_GRACE_MS = 5000;
 const MAX_MEMORY_CAPTURE_BYTES = 16 * 1024 * 1024;
 const MAX_SINGLE_LINE_BYTES = 2 * 1024 * 1024;
@@ -384,7 +384,8 @@ export function buildInvocation(options: {
         'Edit,Write,NotebookEdit',
         '--no-session-persistence',
         '--output-format',
-        'json',
+        'stream-json',
+        '--verbose',
         '--add-dir',
         reviewDir,
         '--',
@@ -480,6 +481,62 @@ function parseJsonObjectLenient(raw: string): Record<string, unknown> | null {
   return null;
 }
 
+const CLAUDE_STREAM_EVENT_TYPES = new Set(['system', 'assistant', 'user', 'rate_limit_event', 'result']);
+
+function parseClaudeStreamOrJson(raw: string): {
+  resultObj: Record<string, unknown> | null;
+  sawStreamEvents: boolean;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) return { resultObj: null, sawStreamEvents: false };
+
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>;
+      const evtType = typeof obj.type === 'string' ? obj.type : null;
+      if (evtType && evtType !== 'result' && CLAUDE_STREAM_EVENT_TYPES.has(evtType)) {
+        return { resultObj: null, sawStreamEvents: true };
+      }
+      return { resultObj: obj, sawStreamEvents: evtType === 'result' };
+    }
+  } catch {
+    // Fall through to NDJSON / banner-prefixed parsing
+  }
+
+  let resultObj: Record<string, unknown> | null = null;
+  let lastLegacyObj: Record<string, unknown> | null = null;
+  let sawStreamEvents = false;
+
+  for (const rawLine of trimmed.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith('{') || !line.endsWith('}')) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+    const obj = parsed as Record<string, unknown>;
+    const evtType = typeof obj.type === 'string' ? obj.type : null;
+
+    if (evtType === 'result') {
+      resultObj = obj;
+      sawStreamEvents = true;
+    } else if (evtType && CLAUDE_STREAM_EVENT_TYPES.has(evtType)) {
+      sawStreamEvents = true;
+    } else {
+      lastLegacyObj = obj;
+    }
+  }
+
+  return {
+    resultObj: resultObj ?? (sawStreamEvents ? null : lastLegacyObj),
+    sawStreamEvents,
+  };
+}
+
 export function parseClaudeOutput(params: {
   stdout: string;
   stderr: string;
@@ -504,7 +561,7 @@ export function parseClaudeOutput(params: {
     };
   }
 
-  const obj = parseJsonObjectLenient(stdout);
+  const { resultObj: obj, sawStreamEvents } = parseClaudeStreamOrJson(stdout);
 
   let runtimeModel: string | null = null;
   if (obj?.modelUsage && typeof obj.modelUsage === 'object' && !Array.isArray(obj.modelUsage)) {
@@ -555,6 +612,7 @@ export function parseClaudeOutput(params: {
     const displayFallback =
       rawErrorEvidence ??
       (!obj && stderr.trim() ? stderr.trim() : null) ??
+      (!obj && sawStreamEvents ? 'Incomplete claude stream-json output (missing result event)' : null) ??
       (!obj ? 'Failed to parse claude JSON output' : 'Empty review result from claude');
     return {
       status: classifyError({ exitCode, timedOut, stdout, stderr, parsedError: rawErrorEvidence }),
@@ -1897,7 +1955,83 @@ async function readTruncatedStreamSummary(params: {
       return { ok: true, compactStdout: keptLines.join('\n'), error: null };
     }
 
-    // claude / agy: capture the final valid JSON object line under bounded per-line memory.
+    if (agent === 'claude') {
+      // claude stream-json (or legacy single JSON): safely skip oversized intermediate tool/thinking
+      // lines and retain the final `type: "result"` event (or legacy JSON object when no stream events appear).
+      let lastResultLine = '';
+      let lastLegacyJsonLine = '';
+      let sawStreamEvents = false;
+      let oversizedResultError: string | null = null;
+      let lastNonEmptyMalformed = false;
+
+      await scanFileLinesBounded(rawStdoutPath, MAX_SINGLE_LINE_BYTES, (line, prefix, oversized) => {
+        const trimmedPrefix = prefix.trimStart();
+        if (!trimmedPrefix) return true;
+        if (oversized) {
+          if (/"type"\s*:\s*"result"/.test(trimmedPrefix)) {
+            oversizedResultError = `Reviewer claude final result event exceeded ${MAX_SINGLE_LINE_BYTES} byte single-line limit`;
+            return false;
+          }
+          if (/"type"\s*:\s*"(?:system|assistant|user|rate_limit_event)"/.test(trimmedPrefix)) {
+            sawStreamEvents = true;
+          }
+          lastNonEmptyMalformed = false;
+          return true;
+        }
+        const trimmed = (line ?? '').trim();
+        if (!trimmed || !trimmed.startsWith('{')) {
+          lastNonEmptyMalformed = false;
+          return true;
+        }
+        try {
+          const parsed: unknown = JSON.parse(trimmed);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            lastNonEmptyMalformed = true;
+            return true;
+          }
+          const evt = parsed as Record<string, unknown>;
+          const evtType = typeof evt.type === 'string' ? evt.type : null;
+          lastNonEmptyMalformed = false;
+          if (evtType === 'result') {
+            lastResultLine = trimmed;
+            sawStreamEvents = true;
+          } else if (evtType && CLAUDE_STREAM_EVENT_TYPES.has(evtType)) {
+            sawStreamEvents = true;
+          } else {
+            lastLegacyJsonLine = trimmed;
+          }
+        } catch {
+          lastNonEmptyMalformed = true;
+        }
+        return true;
+      });
+
+      if (oversizedResultError) {
+        return { ok: false, compactStdout: '', error: oversizedResultError };
+      }
+      if (lastResultLine) {
+        return { ok: true, compactStdout: lastResultLine, error: null };
+      }
+      if (sawStreamEvents) {
+        return {
+          ok: false,
+          compactStdout: '',
+          error: 'Incomplete Claude stream-json output after oversized stdout (missing result event)',
+        };
+      }
+      if (lastNonEmptyMalformed || !lastLegacyJsonLine) {
+        return {
+          ok: false,
+          compactStdout: '',
+          error: lastNonEmptyMalformed
+            ? 'Reviewer claude oversized stdout ended with a malformed JSON object'
+            : `Reviewer claude stdout exceeded ${MAX_MEMORY_CAPTURE_BYTES} bytes and final JSON object could not be recovered`,
+        };
+      }
+      return { ok: true, compactStdout: lastLegacyJsonLine, error: null };
+    }
+
+    // agy: capture the final valid JSON object line under bounded per-line memory.
     let lastJsonLine = '';
     let finalLineProblem: string | null = null;
     await scanFileLinesBounded(rawStdoutPath, MAX_SINGLE_LINE_BYTES, (line, prefix, oversized) => {
@@ -2366,8 +2500,8 @@ function printHelp(): void {
 Commands:
   detect   --host <agent> [--reviewers <csv>] [--allow-self]
   prepare  --review-dir <dir> --base <ref> [--head <ref>] [--include-working-tree] [--scope both|test|code] [--cwd <dir>]
-  review   --review-dir <dir> --round <N> --prompt-file <path> (--host <agent> | --reviewers <csv>) [--allow-self] [--allow-unsafe-readonly] [--timeout-sec 600] [--cwd <dir>]
-  verify   --review-dir <dir> --round <N> --prompts-dir <dir> [--host <agent>] [--min-success <N>] [--allow-unsafe-readonly] [--timeout-sec 600] [--cwd <dir>]
+  review   --review-dir <dir> --round <N> --prompt-file <path> (--host <agent> | --reviewers <csv>) [--allow-self] [--allow-unsafe-readonly] [--timeout-sec 1200] [--cwd <dir>]
+  verify   --review-dir <dir> --round <N> --prompts-dir <dir> [--host <agent>] [--min-success <N>] [--allow-unsafe-readonly] [--timeout-sec 1200] [--cwd <dir>]
 
 Exit codes:
   0  Success (including partial 2/3 success when >=2 reviewers succeeded)

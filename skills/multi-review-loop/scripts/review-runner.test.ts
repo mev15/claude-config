@@ -272,7 +272,8 @@ test('buildInvocation produces exact read-only argv arrays with zero model/effor
       'Edit,Write,NotebookEdit',
       '--no-session-persistence',
       '--output-format',
-      'json',
+      'stream-json',
+      '--verbose',
       '--add-dir',
       reviewDir,
       '--',
@@ -400,6 +401,54 @@ test('parseClaudeOutput selects highest-cost canonicalModel, handles banner/429/
   });
   assert.equal(cliStderrErr.status, 'error');
   assert.match(cliStderrErr.error ?? '', /Invalid argument usage/);
+
+  // stream-json NDJSON: selects final type="result" even when followed by trailing hook/rate_limit events
+  const streamJson = [
+    JSON.stringify({ type: 'system', subtype: 'init', model: 'claude-fable-5-2', session_id: 'sess-stream' }),
+    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'thinking', thinking: '...' }] } }),
+    JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', content: 'file body' }] } }),
+    JSON.stringify({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: 'sess-stream',
+      result: '## Test Findings\nNone\n\n## Code Findings\nNone',
+      usage: { input_tokens: 15, output_tokens: 40 },
+      modelUsage: {
+        'claude-fable-5-2': { canonicalModel: 'claude-fable-5-2', costUSD: 0.42, outputTokens: 40 },
+      },
+    }),
+    JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed' } }),
+  ].join('\n');
+  const streamRes = parseClaudeOutput({
+    stdout: streamJson,
+    stderr: '',
+    exitCode: 0,
+    timedOut: false,
+    settings: { effortLevel: 'high', modelSettings: { 'claude-fable-5-2': { effortLevel: 'xhigh' } } },
+    env: {},
+  });
+  assert.equal(streamRes.status, 'ok');
+  assert.equal(streamRes.runtimeModel, 'claude-fable-5-2');
+  assert.equal(streamRes.runtimeEffort, 'xhigh');
+  assert.equal(streamRes.sessionId, 'sess-stream');
+  assert.match(streamRes.text, /## Code Findings/);
+
+  // Incomplete stream-json (missing type="result") must fail closed even on exitCode=0
+  const incompleteStream = [
+    JSON.stringify({ type: 'system', subtype: 'init', model: 'claude-fable-5-2', session_id: 'sess-inc' }),
+    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'partial' }] } }),
+  ].join('\n');
+  const incompleteRes = parseClaudeOutput({
+    stdout: incompleteStream,
+    stderr: '',
+    exitCode: 0,
+    timedOut: false,
+    settings: { effortLevel: 'xhigh' },
+    env: {},
+  });
+  assert.equal(incompleteRes.status, 'error');
+  assert.match(incompleteRes.error ?? '', /missing result event/i);
 });
 
 test('parseCodexOutput prefers -o lastMessageText, falls back to JSONL, and classifies 429/timeout', () => {
@@ -881,7 +930,9 @@ echo '{"type":"step_finish","sessionID":"ses_fake","part":{"reason":"stop","toke
 PROMPT="\${!#}"
 if [ -z "$PROMPT" ]; then echo "missing prompt" >&2; exit 2; fi
 if [ -n "\${FAKE_CAPTURE_DIR:-}" ]; then printf "%s" "$PROMPT" > "$FAKE_CAPTURE_DIR/claude.prompt"; fi
-echo '{"is_error":false,"session_id":"cl-fake","result":"Claude finding ok","modelUsage":{"claude-fable-5-2":{"canonicalModel":"claude-fable-5-2","costUSD":0.1}}}'
+echo '{"type":"system","subtype":"init","model":"claude-fable-5-2","session_id":"cl-fake"}'
+echo '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"reviewing"}]}}'
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-fake","result":"Claude finding ok","modelUsage":{"claude-fable-5-2":{"canonicalModel":"claude-fable-5-2","costUSD":0.1}}}'
 `,
   );
 
