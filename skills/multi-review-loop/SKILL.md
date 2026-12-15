@@ -2,7 +2,7 @@
 name: multi-review-loop
 description: "Use when code and/or tests are ready for independent multi-agent blind review. Automatically picks the other 3 external agents (from Claude/Codex/AGY/OpenCode) to blind-review in parallel, de-biased cross-checks missed Critical/Important findings, fixes in a loop, and posts one consolidated round-by-round PR comment. Triggers on 'multi review', '多模型 review', '多 agent review', '会审', '/multi-review-loop'."
 metadata:
-  version: "1.0.0"
+  version: "1.1.0"
 ---
 
 # Multi-Review Loop
@@ -233,10 +233,16 @@ $RUN_TS verify \
 
 ### Step 5: Publish Consolidated PR Comment (Once at End)
 
-整个 review loop 结束后（通过或达到 5 轮上限），将 **Round 1 ~ Round N 的全部明细与裁决**合并生成 `$REVIEW_DIR/pr-comment.md`，并在对话中直接展示，同时：
+整个 review loop 结束后（通过或达到 5 轮上限），先运行 `timing` 子命令汇总各轮及各 Agent 精确用时：
+
+```bash
+$RUN_TS timing --review-dir "$REVIEW_DIR"
+```
+
+再将 **Round 1 ~ Round N 的全部明细、用时与裁决**合并生成 `$REVIEW_DIR/pr-comment.md`，并在对话中直接展示，同时：
 - 若当前分支已有 PR：用 `gh pr comment <PR_NUMBER> --body-file "$REVIEW_DIR/pr-comment.md"`（跨 fork 仓库按项目要求加 `-R <owner>/<repo>`）一次性发出 **1 条完整评论**；
 - 若尚未开 PR：保存 `$REVIEW_DIR/pr-comment.md` 并在对话汇报中提示，待 `gh pr create` 后立即补发该评论。
-- **版本号来源**：评论顶部的 `Skill 版本` 必须从 runner 输出（`detect` / `blind-manifest.json`）中的 `skillVersion` 原样抄录，严禁手写或凭记忆填写，方便后续按版本排查问题。
+- **版本号与用时来源**：评论顶部的 `Skill 版本`（`skillVersion`）、`审查用时`（`timing` 输出的 `summaryLine`）以及每轮标题下的 `本轮用时`（对应 `rounds[].markdownLine`，异常步自动附带 `429` / `timeout` / `error` 标记）必须从 runner 输出原样抄录，严禁手写或自行换算毫秒，方便后续按版本与耗时评估各 Agent 表现。
 
 #### PR 评论格式（无模型战绩统计表；表格仅放短字段与各 Agent 结论，位置与根因详述放在表格下方逐条列出）
 
@@ -245,6 +251,7 @@ $RUN_TS verify \
 
 - **Skill 版本**：`multi-review-loop v<skillVersion>`
 - **审查范围**：`<BASE_SHA_SHORT>..<HEAD_SHA_SHORT>`（`scope=both`，共 <K> 轮，最终状态：✅ 通过 / ⚠️ 达上限）
+- **审查用时**：外部墙钟合计 `4m08s`（各 Agent 累计：`<agent1>` `2m29s` · `<agent2>` `3m20s` · `<agent3>` `3m27s`）
 - **参与模型与默认 Effort**（按 manifest 中的 `modelSource` / `effortSource` 标明 `runtime` 或 `config`）：
   - 主控：`<host>` · `<exact_model>` · `effort=<effort>`
   - Reviewer 1：`<agent1>` · `<model>` (`<modelSource>`) · `effort=<effort>` (`<effortSource>`)
@@ -252,6 +259,8 @@ $RUN_TS verify \
   - Reviewer 3：`<agent3>` · `<model>` (`<modelSource>`) · `effort=<effort>` (`<effortSource>`)
 
 ### Round 1（基线 `<sha>`）
+
+- **本轮用时**：盲审 `2m15s`（`<agent1>` `1m12s` · `<agent2>` `2m15s` · `<agent3>` `1m48s`）｜质询 `48s`（`<agent1>` `35s` · `<agent3>` `48s`）
 
 | ID | 分类 | <Agent1> | <Agent2> | <Agent3> | 终裁 |
 |---|---|---|---|---|---|
@@ -274,6 +283,8 @@ $RUN_TS verify \
 > 级别：**严重**（硬伤必改）｜**重要**（实质缺陷，应改或给源码铁证驳回）｜**轻微**（细节建议，不阻塞）｜`❌` 驳回（反证不成立）
 
 ### Round 2（复审 `<sha>`）
+
+- **本轮用时**：盲审 `1m05s`（`<agent1>` `42s` · `<agent2>` `1m05s` · `<agent3>` `51s`）
 
 3 个 reviewer 均确认 Round 1 修复到位，无新增严重/重要问题，审查通过。
 （若 Round 2 有新增或残留问题，继续按同结构列出表格与本轮问题明细。）
