@@ -10,6 +10,7 @@
  *   prepare  Export git diff (scope=both|test|code) and collect case docs.
  *   review   Run blind review (or Round 2+ re-review) concurrently across reviewers.
  *   verify   Run one batched de-biased cross-check round for missed findings.
+ *   timing   Aggregate per-round and per-agent review/verify durations from manifests.
  */
 
 import crypto from 'node:crypto';
@@ -17,6 +18,7 @@ import { execFile, execFileSync, spawn, type ChildProcessByStdio } from 'node:ch
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import type { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -96,8 +98,59 @@ export interface RunManifest {
   mutatedFiles: string[];
   startedAt: string;
   finishedAt: string;
+  durationMs: number;
   hostConfig: AgentConfigInfo | null;
   results: ReviewerRunRecord[];
+}
+
+export interface TimingAgentStepRecord {
+  agent: AgentKind;
+  status: ReviewerStatus;
+  durationMs: number;
+  duration: string;
+}
+
+export interface TimingPhaseSummary {
+  durationMs: number;
+  duration: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  results: TimingAgentStepRecord[];
+  markdown: string;
+}
+
+export interface RoundTimingSummary {
+  round: number;
+  blind: TimingPhaseSummary | null;
+  verify: TimingPhaseSummary | null;
+  wallClockMs: number;
+  wallClock: string;
+  markdownLine: string;
+}
+
+export interface AgentTimingTotals {
+  agent: AgentKind;
+  totalMs: number;
+  total: string;
+  blindMs: number;
+  blind: string;
+  verifyMs: number;
+  verify: string;
+  blindCount: number;
+  verifyCount: number;
+  okCount: number;
+  failCount: number;
+}
+
+export interface ReviewTimingSummary {
+  skillVersion: string;
+  reviewDir: string;
+  roundCount: number;
+  totalWallClockMs: number;
+  totalWallClock: string;
+  agents: AgentTimingTotals[];
+  rounds: RoundTimingSummary[];
+  summaryLine: string;
 }
 
 export interface GitWorkspaceSnapshot {
@@ -219,6 +272,39 @@ export function isAgentKind(value: string): value is AgentKind {
 
 export function isReviewScope(value: string): value is ReviewScope {
   return value === 'both' || value === 'test' || value === 'code';
+}
+
+function isReviewerStatus(value: unknown): value is ReviewerStatus {
+  return value === 'ok' || value === 'rate_limited' || value === 'timeout' || value === 'error';
+}
+
+function elapsedMs(startMark: number): number {
+  return Math.max(0, Math.round(performance.now() - startMark));
+}
+
+export function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0s';
+  const roundedMs = Math.round(ms);
+  if (roundedMs === 0) return '0s';
+  if (roundedMs < 1000) return `${roundedMs}ms`;
+  const totalSec = Math.round(roundedMs / 1000);
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  if (hours > 0) {
+    return `${hours}h${String(minutes).padStart(2, '0')}m${String(seconds).padStart(2, '0')}s`;
+  }
+  if (minutes > 0) {
+    return `${minutes}m${String(seconds).padStart(2, '0')}s`;
+  }
+  return `${seconds}s`;
+}
+
+function formatStatusSuffix(status: ReviewerStatus): string {
+  if (status === 'ok') return '';
+  if (status === 'rate_limited') return ' 429';
+  if (status === 'timeout') return ' timeout';
+  return ' error';
 }
 
 export function parseAgentList(raw: string): AgentKind[] {
@@ -1584,7 +1670,7 @@ async function runProcess(params: {
   durationMs: number;
 }> {
   const { spec, cwd, timeoutSec, rawStdoutPath, rawStderrPath } = params;
-  const start = Date.now();
+  const start = performance.now();
 
   let stdoutFd: number;
   let stderrFd: number;
@@ -1599,7 +1685,7 @@ async function runProcess(params: {
       stdoutTruncated: false,
       stderrTruncated: false,
       ioError: `Failed to open ${rawStdoutPath}: ${err instanceof Error ? err.message : String(err)}`,
-      durationMs: Date.now() - start,
+      durationMs: elapsedMs(start),
     };
   }
   try {
@@ -1618,7 +1704,7 @@ async function runProcess(params: {
       stdoutTruncated: false,
       stderrTruncated: false,
       ioError: `Failed to open ${rawStderrPath}: ${err instanceof Error ? err.message : String(err)}`,
-      durationMs: Date.now() - start,
+      durationMs: elapsedMs(start),
     };
   }
   try {
@@ -1674,7 +1760,7 @@ async function runProcess(params: {
           stdoutTruncated: false,
           stderrTruncated: false,
           ioError,
-          durationMs: Date.now() - start,
+          durationMs: elapsedMs(start),
         });
       });
       return;
@@ -1817,7 +1903,7 @@ async function runProcess(params: {
           stdoutTruncated,
           stderrTruncated,
           ioError,
-          durationMs: Date.now() - start,
+          durationMs: elapsedMs(start),
         });
       })();
     };
@@ -2600,6 +2686,7 @@ Commands:
   prepare  --review-dir <dir> --base <ref> [--head <ref>] [--include-working-tree] [--scope both|test|code] [--cwd <dir>]
   review   --review-dir <dir> --round <N> --prompt-file <path> (--host <agent> | --reviewers <csv>) [--allow-self] [--allow-unsafe-readonly] [--timeout-sec 1200] [--cwd <dir>]
   verify   --review-dir <dir> --round <N> --prompts-dir <dir> [--host <agent>] [--min-success <N>] [--allow-unsafe-readonly] [--timeout-sec 1200] [--cwd <dir>]
+  timing   --review-dir <dir>
 
 Exit codes:
   0  Success (including partial 2/3 success when >=2 reviewers succeeded)
@@ -2799,6 +2886,7 @@ async function handleReview(flags: Record<string, string | boolean>): Promise<nu
   }
 
   const startedAt = new Date().toISOString();
+  const startMark = performance.now();
 
   const results = await Promise.all(
     reviewers.map((agent) =>
@@ -2817,6 +2905,7 @@ async function handleReview(flags: Record<string, string | boolean>): Promise<nu
     ),
   );
 
+  const durationMs = elapsedMs(startMark);
   const finishedAt = new Date().toISOString();
   const afterSnap = captureGitSnapshot(cwd, reviewDir);
   const mutatedFiles = diffGitSnapshots(beforeSnap, afterSnap);
@@ -2843,6 +2932,7 @@ async function handleReview(flags: Record<string, string | boolean>): Promise<nu
     mutatedFiles,
     startedAt,
     finishedAt,
+    durationMs,
     hostConfig: host ? detectAgentConfig(host) : null,
     results,
   };
@@ -2854,6 +2944,30 @@ async function handleReview(flags: Record<string, string | boolean>): Promise<nu
   } catch (err) {
     manifestWriteError = `Failed writing ${manifestPath}: ${err instanceof Error ? err.message : String(err)}`;
     console.error(`ERROR: ${manifestWriteError}`);
+  }
+
+  if (!manifestWriteError) {
+    // Clear any stale verify-manifest.json from an earlier run of this same round so
+    // `timing` cannot pair the new blind review with an obsolete verification pass.
+    const staleVerifyManifestPath = path.join(roundDir, 'verify-manifest.json');
+    try {
+      let staleVerifyStat: fs.Stats | null = null;
+      try {
+        staleVerifyStat = fs.lstatSync(staleVerifyManifestPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+      if (staleVerifyStat) {
+        assertSubpathContainedNoSymlink(staleVerifyManifestPath, roundDir);
+        if (!staleVerifyStat.isFile()) {
+          throw new Error(`Stale verify manifest path "${staleVerifyManifestPath}" is not a regular file`);
+        }
+        fs.rmSync(staleVerifyManifestPath, { force: true });
+      }
+    } catch (err) {
+      manifestWriteError = `Failed clearing stale ${staleVerifyManifestPath}: ${err instanceof Error ? err.message : String(err)}`;
+      console.error(`ERROR: ${manifestWriteError}`);
+    }
   }
 
   console.log(JSON.stringify({ manifestPath, manifestWriteError, ...manifest }, null, 2));
@@ -2932,6 +3046,7 @@ async function handleVerify(flags: Record<string, string | boolean>): Promise<nu
   }
 
   const startedAt = new Date().toISOString();
+  const startMark = performance.now();
 
   const results = await Promise.all(
     jobs.map((job) =>
@@ -2950,6 +3065,7 @@ async function handleVerify(flags: Record<string, string | boolean>): Promise<nu
     ),
   );
 
+  const durationMs = elapsedMs(startMark);
   const finishedAt = new Date().toISOString();
   const afterSnap = captureGitSnapshot(cwd, reviewDir);
   const mutatedFiles = diffGitSnapshots(beforeSnap, afterSnap);
@@ -2976,6 +3092,7 @@ async function handleVerify(flags: Record<string, string | boolean>): Promise<nu
     mutatedFiles,
     startedAt,
     finishedAt,
+    durationMs,
     hostConfig: host ? detectAgentConfig(host) : null,
     results,
   };
@@ -2997,6 +3114,288 @@ async function handleVerify(flags: Record<string, string | boolean>): Promise<nu
   return 0;
 }
 
+function parsePhaseManifest(params: {
+  manifestPath: string;
+  reviewDir: string;
+  expectedRound: number;
+  expectedPhase: 'review' | 'verify';
+}): TimingPhaseSummary {
+  const { manifestPath, reviewDir, expectedRound, expectedPhase } = params;
+  assertSubpathContainedNoSymlink(manifestPath, reviewDir);
+  const st = fs.lstatSync(manifestPath);
+  if (!st.isFile()) {
+    throw new Error(`Manifest path "${manifestPath}" is not a regular file`);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  } catch (err) {
+    throw new Error(
+      `Failed to parse manifest "${manifestPath}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Manifest "${manifestPath}" must be a JSON object`);
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  if (obj.phase !== undefined && obj.phase !== expectedPhase) {
+    throw new Error(
+      `Manifest "${manifestPath}" has unexpected phase "${String(obj.phase)}" (expected "${expectedPhase}")`,
+    );
+  }
+  if (obj.round !== undefined && obj.round !== expectedRound) {
+    throw new Error(
+      `Manifest "${manifestPath}" has unexpected round "${String(obj.round)}" (expected ${expectedRound})`,
+    );
+  }
+  if (!Array.isArray(obj.results)) {
+    throw new Error(`Manifest "${manifestPath}" is missing required "results" array`);
+  }
+
+  const results: TimingAgentStepRecord[] = [];
+  for (let i = 0; i < obj.results.length; i++) {
+    const rawRec = obj.results[i];
+    if (!rawRec || typeof rawRec !== 'object' || Array.isArray(rawRec)) {
+      throw new Error(`Manifest "${manifestPath}" results[${i}] must be an object`);
+    }
+    const rec = rawRec as Record<string, unknown>;
+    if (typeof rec.agent !== 'string' || !isAgentKind(rec.agent)) {
+      throw new Error(`Manifest "${manifestPath}" results[${i}] has invalid agent "${String(rec.agent)}"`);
+    }
+    if (!isReviewerStatus(rec.status)) {
+      throw new Error(`Manifest "${manifestPath}" results[${i}] has invalid status "${String(rec.status)}"`);
+    }
+    if (typeof rec.durationMs !== 'number' || !Number.isFinite(rec.durationMs) || rec.durationMs < 0) {
+      throw new Error(
+        `Manifest "${manifestPath}" results[${i}] has invalid durationMs "${String(rec.durationMs)}"`,
+      );
+    }
+    const durationMs = Math.round(rec.durationMs);
+    results.push({
+      agent: rec.agent,
+      status: rec.status,
+      durationMs,
+      duration: formatDuration(durationMs),
+    });
+  }
+
+  const startedAt = typeof obj.startedAt === 'string' && obj.startedAt.trim() ? obj.startedAt.trim() : null;
+  const finishedAt = typeof obj.finishedAt === 'string' && obj.finishedAt.trim() ? obj.finishedAt.trim() : null;
+
+  let durationMs: number;
+  if (obj.durationMs !== undefined) {
+    if (typeof obj.durationMs !== 'number' || !Number.isFinite(obj.durationMs) || obj.durationMs < 0) {
+      throw new Error(`Manifest "${manifestPath}" has invalid top-level durationMs "${String(obj.durationMs)}"`);
+    }
+    durationMs = Math.round(obj.durationMs);
+  } else {
+    const startMs = startedAt ? Date.parse(startedAt) : Number.NaN;
+    const finishMs = finishedAt ? Date.parse(finishedAt) : Number.NaN;
+    if (Number.isFinite(startMs) && Number.isFinite(finishMs) && finishMs >= startMs) {
+      durationMs = Math.round(finishMs - startMs);
+    } else {
+      durationMs = results.reduce((max, r) => Math.max(max, r.durationMs), 0);
+    }
+  }
+
+  const duration = formatDuration(durationMs);
+  const phaseLabel = expectedPhase === 'review' ? '盲审' : '质询';
+  const details = results
+    .map((r) => `\`${r.agent}\` \`${r.duration}${formatStatusSuffix(r.status)}\``)
+    .join(' · ');
+  const markdown = details ? `${phaseLabel} \`${duration}\`（${details}）` : `${phaseLabel} \`${duration}\``;
+
+  return {
+    durationMs,
+    duration,
+    startedAt,
+    finishedAt,
+    results,
+    markdown,
+  };
+}
+
+export function summarizeReviewTiming(reviewDir: string): ReviewTimingSummary {
+  const resolvedDir = path.resolve(reviewDir);
+  let dirStat: fs.Stats;
+  try {
+    dirStat = fs.lstatSync(resolvedDir);
+  } catch (err) {
+    throw new Error(
+      `Cannot read --review-dir "${resolvedDir}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`--review-dir "${resolvedDir}" must be a non-symlink directory`);
+  }
+
+  const roundCandidates: Array<{ round: number; name: string }> = [];
+  for (const ent of fs.readdirSync(resolvedDir, { withFileTypes: true })) {
+    const match = ent.name.match(/^round-([1-9]\d*)$/);
+    if (!match) continue;
+    const roundPath = path.join(resolvedDir, ent.name);
+    assertSubpathContainedNoSymlink(roundPath, resolvedDir);
+    if (!ent.isDirectory()) {
+      throw new Error(`Round entry "${roundPath}" is not a directory`);
+    }
+    roundCandidates.push({ round: Number(match[1]), name: ent.name });
+  }
+  roundCandidates.sort((a, b) => a.round - b.round);
+
+  const rounds: RoundTimingSummary[] = [];
+  const agentOrder: AgentKind[] = [];
+  const agentMap = new Map<
+    AgentKind,
+    {
+      blindMs: number;
+      verifyMs: number;
+      blindCount: number;
+      verifyCount: number;
+      okCount: number;
+      failCount: number;
+    }
+  >();
+
+  const recordAgent = (rec: TimingAgentStepRecord, phase: 'review' | 'verify') => {
+    let acc = agentMap.get(rec.agent);
+    if (!acc) {
+      acc = { blindMs: 0, verifyMs: 0, blindCount: 0, verifyCount: 0, okCount: 0, failCount: 0 };
+      agentMap.set(rec.agent, acc);
+      agentOrder.push(rec.agent);
+    }
+    if (phase === 'review') {
+      acc.blindMs += rec.durationMs;
+      acc.blindCount += 1;
+    } else {
+      acc.verifyMs += rec.durationMs;
+      acc.verifyCount += 1;
+    }
+    if (rec.status === 'ok') {
+      acc.okCount += 1;
+    } else {
+      acc.failCount += 1;
+    }
+  };
+
+  for (const cand of roundCandidates) {
+    const roundDir = path.join(resolvedDir, cand.name);
+    const blindPath = path.join(roundDir, 'blind-manifest.json');
+    const verifyPath = path.join(roundDir, 'verify-manifest.json');
+
+    const hasBlind = (() => {
+      try {
+        fs.lstatSync(blindPath);
+        return true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        throw err;
+      }
+    })();
+    const hasVerify = (() => {
+      try {
+        fs.lstatSync(verifyPath);
+        return true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        throw err;
+      }
+    })();
+
+    if (!hasBlind && !hasVerify) continue;
+
+    const blind = hasBlind
+      ? parsePhaseManifest({
+          manifestPath: blindPath,
+          reviewDir: resolvedDir,
+          expectedRound: cand.round,
+          expectedPhase: 'review',
+        })
+      : null;
+    const verify = hasVerify
+      ? parsePhaseManifest({
+          manifestPath: verifyPath,
+          reviewDir: resolvedDir,
+          expectedRound: cand.round,
+          expectedPhase: 'verify',
+        })
+      : null;
+
+    if (blind) {
+      for (const rec of blind.results) recordAgent(rec, 'review');
+    }
+    if (verify) {
+      for (const rec of verify.results) recordAgent(rec, 'verify');
+    }
+
+    const wallClockMs = (blind?.durationMs ?? 0) + (verify?.durationMs ?? 0);
+    const parts = [blind?.markdown, verify?.markdown].filter((p): p is string => Boolean(p));
+    rounds.push({
+      round: cand.round,
+      blind,
+      verify,
+      wallClockMs,
+      wallClock: formatDuration(wallClockMs),
+      markdownLine: `- **本轮用时**：${parts.join('｜')}`,
+    });
+  }
+
+  if (rounds.length === 0) {
+    throw new Error(`No review/verify manifest files found under "${resolvedDir}"`);
+  }
+
+  const totalWallClockMs = rounds.reduce((sum, r) => sum + r.wallClockMs, 0);
+  const totalWallClock = formatDuration(totalWallClockMs);
+
+  const agents: AgentTimingTotals[] = agentOrder.map((agent) => {
+    const acc = agentMap.get(agent)!;
+    const totalMs = acc.blindMs + acc.verifyMs;
+    return {
+      agent,
+      totalMs,
+      total: formatDuration(totalMs),
+      blindMs: acc.blindMs,
+      blind: formatDuration(acc.blindMs),
+      verifyMs: acc.verifyMs,
+      verify: formatDuration(acc.verifyMs),
+      blindCount: acc.blindCount,
+      verifyCount: acc.verifyCount,
+      okCount: acc.okCount,
+      failCount: acc.failCount,
+    };
+  });
+
+  const agentParts = agents
+    .map((a) =>
+      a.failCount > 0
+        ? `\`${a.agent}\` \`${a.total}\` (含${a.failCount}次异常)`
+        : `\`${a.agent}\` \`${a.total}\``,
+    )
+    .join(' · ');
+  const summaryLine = agentParts
+    ? `- **审查用时**：外部墙钟合计 \`${totalWallClock}\`（各 Agent 累计：${agentParts}）`
+    : `- **审查用时**：外部墙钟合计 \`${totalWallClock}\``;
+
+  return {
+    skillVersion: readSkillVersion(),
+    reviewDir: resolvedDir,
+    roundCount: rounds.length,
+    totalWallClockMs,
+    totalWallClock,
+    agents,
+    rounds,
+    summaryLine,
+  };
+}
+
+async function handleTiming(flags: Record<string, string | boolean>): Promise<number> {
+  const reviewDir = path.resolve(getRequiredStringFlag(flags, 'review-dir'));
+  const summary = summarizeReviewTiming(reviewDir);
+  console.log(JSON.stringify(summary, null, 2));
+  return 0;
+}
+
 async function main(): Promise<void> {
   try {
     const { command, flags } = parseCliArgs(process.argv.slice(2));
@@ -3014,6 +3413,8 @@ async function main(): Promise<void> {
       code = await handleReview(flags);
     } else if (command === 'verify') {
       code = await handleVerify(flags);
+    } else if (command === 'timing') {
+      code = await handleTiming(flags);
     } else {
       throw new Error(`Unknown command "${command}". Run with --help for usage.`);
     }

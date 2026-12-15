@@ -13,6 +13,7 @@ import {
   detectAgentConfig,
   diffGitSnapshots,
   extractOpencodeModelFromExport,
+  formatDuration,
   isBwrapUsable,
   isTerminalOpencodeFinishReason,
   parseAgyModelAndEffort,
@@ -28,6 +29,7 @@ import {
   resolveClaudeEffort,
   sanitizePromptArg,
   selectReviewers,
+  summarizeReviewTiming,
   wrapWithOsReadOnlySandbox,
 } from './review-runner.ts';
 
@@ -1152,6 +1154,65 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-fak
   const vDisk = JSON.parse(fs.readFileSync(vOkJson.manifestPath, 'utf8'));
   assert.equal(vDisk.skillVersion, expectedSkillVersion);
   assert.equal(vDisk.succeededCount, 2);
+  assert.equal(typeof vOkJson.durationMs, 'number');
+  assert.ok(Number.isInteger(vOkJson.durationMs) && vOkJson.durationMs >= 0);
+  assert.equal(vDisk.durationMs, vOkJson.durationMs);
+
+  // 8b. timing subcommand E2E on a clean multi-round session + stale verify cleanup on round rerun
+  const timingDir = makeTempDir(t, 'mrl-timing-e2e-');
+  const timingR1 = runRunnerCli(
+    ['review', '--host', 'claude', '--review-dir', timingDir, '--round', '1', '--prompt-file', promptPath, '--cwd', repo, ...sandboxFallbackArgs],
+    { cwd: repo, env: baseEnv },
+  );
+  assert.equal(timingR1.exitCode, 0, timingR1.stderr);
+  const timingR1Json = JSON.parse(timingR1.stdout);
+  assert.ok(Number.isInteger(timingR1Json.durationMs) && timingR1Json.durationMs >= 0);
+  const timingR1Disk = JSON.parse(fs.readFileSync(timingR1Json.manifestPath, 'utf8'));
+  assert.equal(timingR1Disk.durationMs, timingR1Json.durationMs);
+
+  const timingVPrompts = path.join(timingDir, 'vprompts');
+  fs.mkdirSync(timingVPrompts, { recursive: true });
+  fs.writeFileSync(path.join(timingVPrompts, 'agy.txt'), 'Verify timing item 1');
+  fs.writeFileSync(path.join(timingVPrompts, 'opencode.txt'), 'Verify timing item 2');
+  const timingV1 = runRunnerCli(
+    ['verify', '--host', 'claude', '--review-dir', timingDir, '--round', '1', '--prompts-dir', timingVPrompts, '--cwd', repo, ...sandboxFallbackArgs],
+    { cwd: repo, env: baseEnv },
+  );
+  assert.equal(timingV1.exitCode, 0, timingV1.stderr);
+
+  const timingR2 = runRunnerCli(
+    ['review', '--host', 'claude', '--review-dir', timingDir, '--round', '2', '--prompt-file', promptPath, '--cwd', repo, ...sandboxFallbackArgs],
+    { cwd: repo, env: baseEnv },
+  );
+  assert.equal(timingR2.exitCode, 0, timingR2.stderr);
+
+  const timingCli = runRunnerCli(['timing', '--review-dir', timingDir], { cwd: repo, env: baseEnv });
+  assert.equal(timingCli.exitCode, 0, timingCli.stderr);
+  const timingOut = JSON.parse(timingCli.stdout);
+  assert.equal(timingOut.skillVersion, expectedSkillVersion);
+  assert.equal(timingOut.roundCount, 2);
+  assert.deepEqual(
+    timingOut.rounds.map((r: { round: number }) => r.round),
+    [1, 2],
+  );
+  assert.ok(timingOut.rounds[0].blind !== null && timingOut.rounds[0].verify !== null);
+  assert.ok(timingOut.rounds[1].blind !== null && timingOut.rounds[1].verify === null);
+  assert.match(timingOut.rounds[0].markdownLine, /^- \*\*本轮用时\*\*：盲审 `.*`（`codex` .* · `agy` .* · `opencode` .*）｜质询 `.*`（`agy` .* · `opencode` .*）$/);
+  assert.match(timingOut.rounds[1].markdownLine, /^- \*\*本轮用时\*\*：盲审 `.*`（`codex` .* · `agy` .* · `opencode` .*）$/);
+  assert.match(timingOut.summaryLine, /^- \*\*审查用时\*\*：外部墙钟合计 `.*`（各 Agent 累计：`codex` `.*` · `agy` `.*` · `opencode` `.*`）$/);
+
+  // Rerunning Round 1 blind review MUST clear stale round-1/verify-manifest.json
+  const timingR1Rerun = runRunnerCli(
+    ['review', '--host', 'claude', '--review-dir', timingDir, '--round', '1', '--prompt-file', promptPath, '--cwd', repo, ...sandboxFallbackArgs],
+    { cwd: repo, env: baseEnv },
+  );
+  assert.equal(timingR1Rerun.exitCode, 0, timingR1Rerun.stderr);
+  assert.equal(fs.existsSync(path.join(timingDir, 'round-1', 'verify-manifest.json')), false);
+  const timingAfterRerun = JSON.parse(
+    runRunnerCli(['timing', '--review-dir', timingDir], { cwd: repo, env: baseEnv }).stdout,
+  );
+  assert.equal(timingAfterRerun.rounds[0].verify, null);
+  assert.doesNotMatch(timingAfterRerun.rounds[0].markdownLine, /质询/);
 
   fs.writeFileSync(path.join(verifyPrompts, 'typo.txt'), 'oops');
   const vBad = runRunnerCli(
@@ -1268,4 +1329,200 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-fak
   assert.equal(rE2bigJson.workspaceMutated, false);
   assert.equal(rE2bigJson.results[0].status, 'error');
   assert.match(rE2bigJson.results[0].error, /E2BIG/i);
+});
+
+test('formatDuration handles sub-second, rounding rollovers, hours, and non-finite bounds cleanly', () => {
+  assert.equal(formatDuration(-10), '0s');
+  assert.equal(formatDuration(0), '0s');
+  assert.equal(formatDuration(0.4), '0s');
+  assert.equal(formatDuration(Number.NaN), '0s');
+  assert.equal(formatDuration(Number.POSITIVE_INFINITY), '0s');
+  assert.equal(formatDuration(1), '1ms');
+  assert.equal(formatDuration(450), '450ms');
+  assert.equal(formatDuration(999), '999ms');
+  assert.equal(formatDuration(999.6), '1s');
+  assert.equal(formatDuration(1000), '1s');
+  assert.equal(formatDuration(1499), '1s');
+  assert.equal(formatDuration(1500), '2s');
+  assert.equal(formatDuration(59499), '59s');
+  assert.equal(formatDuration(59500), '1m00s');
+  assert.equal(formatDuration(60000), '1m00s');
+  assert.equal(formatDuration(135000), '2m15s');
+  assert.equal(formatDuration(1200000), '20m00s');
+  assert.equal(formatDuration(3599499), '59m59s');
+  assert.equal(formatDuration(3599500), '1h00m00s');
+  assert.equal(formatDuration(3661000), '1h01m01s');
+});
+
+test('summarizeReviewTiming aggregates multi-round blind/verify manifests, numeric sort, legacy fallback, and failure tags', (t) => {
+  const dir = makeTempDir(t, 'mrl-timing-unit-');
+  const writeManifest = (round: number, fileName: string, payload: Record<string, unknown>) => {
+    const rDir = path.join(dir, `round-${round}`);
+    fs.mkdirSync(rDir, { recursive: true });
+    fs.writeFileSync(path.join(rDir, fileName), JSON.stringify(payload, null, 2));
+  };
+
+  // Round 1: blind + verify (all ok)
+  writeManifest(1, 'blind-manifest.json', {
+    phase: 'review',
+    round: 1,
+    startedAt: '2026-12-15T08:00:00.000Z',
+    finishedAt: '2026-12-15T08:02:15.000Z',
+    durationMs: 135_000,
+    results: [
+      { agent: 'codex', status: 'ok', durationMs: 72_000 },
+      { agent: 'agy', status: 'ok', durationMs: 135_000 },
+      { agent: 'opencode', status: 'ok', durationMs: 108_000 },
+    ],
+  });
+  writeManifest(1, 'verify-manifest.json', {
+    phase: 'verify',
+    round: 1,
+    startedAt: '2026-12-15T08:03:00.000Z',
+    finishedAt: '2026-12-15T08:03:48.000Z',
+    durationMs: 48_000,
+    results: [
+      { agent: 'codex', status: 'ok', durationMs: 35_000 },
+      { agent: 'opencode', status: 'ok', durationMs: 48_000 },
+    ],
+  });
+
+  // Round 2: blind only (legacy v1.0.0 manifest without top-level durationMs -> ISO diff fallback)
+  writeManifest(2, 'blind-manifest.json', {
+    phase: 'review',
+    round: 2,
+    startedAt: '2026-12-15T08:10:00.000Z',
+    finishedAt: '2026-12-15T08:11:05.000Z',
+    results: [
+      { agent: 'codex', status: 'ok', durationMs: 42_000 },
+      { agent: 'agy', status: 'ok', durationMs: 65_000 },
+      { agent: 'opencode', status: 'ok', durationMs: 51_000 },
+    ],
+  });
+
+  // Round 3: unrun placeholder directory (no manifest) -> should be ignored
+  fs.mkdirSync(path.join(dir, 'round-3'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'round-3', 'prompt-blind.txt'), 'draft');
+
+  // Round 10: numeric ordering check + failure statuses + skewed legacy timestamps fallback to max(results)
+  writeManifest(10, 'blind-manifest.json', {
+    phase: 'review',
+    round: 10,
+    startedAt: '2026-12-15T08:20:00.000Z',
+    finishedAt: '2026-12-15T08:19:00.000Z', // skewed backwards -> falls back to max(results) = 1200000
+    results: [
+      { agent: 'codex', status: 'ok', durationMs: 30_000 },
+      { agent: 'agy', status: 'timeout', durationMs: 1_200_000 },
+      { agent: 'opencode', status: 'rate_limited', durationMs: 3_200 },
+    ],
+  });
+  writeManifest(10, 'verify-manifest.json', {
+    phase: 'verify',
+    round: 10,
+    durationMs: 1_200,
+    results: [{ agent: 'opencode', status: 'error', durationMs: 800 }],
+  });
+
+  const summary = summarizeReviewTiming(dir);
+  assert.equal(summary.roundCount, 3);
+  assert.deepEqual(
+    summary.rounds.map((r) => r.round),
+    [1, 2, 10],
+  );
+
+  assert.equal(
+    summary.rounds[0].markdownLine,
+    '- **本轮用时**：盲审 `2m15s`（`codex` `1m12s` · `agy` `2m15s` · `opencode` `1m48s`）｜质询 `48s`（`codex` `35s` · `opencode` `48s`）',
+  );
+  assert.equal(
+    summary.rounds[1].markdownLine,
+    '- **本轮用时**：盲审 `1m05s`（`codex` `42s` · `agy` `1m05s` · `opencode` `51s`）',
+  );
+  assert.equal(
+    summary.rounds[2].markdownLine,
+    '- **本轮用时**：盲审 `20m00s`（`codex` `30s` · `agy` `20m00s timeout` · `opencode` `3s 429`）｜质询 `1s`（`opencode` `800ms error`）',
+  );
+
+  // Total wall clock: (135000+48000) + 65000 + (1200000+1200) = 1449200ms -> 24m09s
+  assert.equal(summary.totalWallClockMs, 1_449_200);
+  assert.equal(summary.totalWallClock, '24m09s');
+
+  const codex = summary.agents.find((a) => a.agent === 'codex')!;
+  assert.equal(codex.totalMs, 179_000);
+  assert.equal(codex.blindMs, 144_000);
+  assert.equal(codex.verifyMs, 35_000);
+  assert.equal(codex.blindCount, 3);
+  assert.equal(codex.verifyCount, 1);
+  assert.equal(codex.okCount, 4);
+  assert.equal(codex.failCount, 0);
+
+  const agy = summary.agents.find((a) => a.agent === 'agy')!;
+  assert.equal(agy.totalMs, 1_400_000);
+  assert.equal(agy.failCount, 1);
+
+  const opencode = summary.agents.find((a) => a.agent === 'opencode')!;
+  assert.equal(opencode.totalMs, 211_000);
+  assert.equal(opencode.failCount, 2);
+
+  assert.equal(
+    summary.summaryLine,
+    '- **审查用时**：外部墙钟合计 `24m09s`（各 Agent 累计：`codex` `2m59s` · `agy` `23m20s` (含1次异常) · `opencode` `3m31s` (含2次异常)）',
+  );
+});
+
+test('summarizeReviewTiming fails closed on symlinks, missing manifests, and corrupt manifest fields', (t) => {
+  // Empty dir -> error
+  const emptyDir = makeTempDir(t, 'mrl-timing-empty-');
+  assert.throws(() => summarizeReviewTiming(emptyDir), /No review\/verify manifest files found/);
+
+  // Symlinked reviewDir -> error
+  const symParent = makeTempDir(t, 'mrl-timing-symparent-');
+  const symReviewDir = path.join(symParent, 'link-dir');
+  fs.symlinkSync(emptyDir, symReviewDir);
+  assert.throws(() => summarizeReviewTiming(symReviewDir), /non-symlink directory/);
+
+  // Symlinked round dir -> error
+  const symRoundParent = makeTempDir(t, 'mrl-timing-symround-');
+  const extRound = makeTempDir(t, 'mrl-timing-extround-');
+  fs.symlinkSync(extRound, path.join(symRoundParent, 'round-1'));
+  assert.throws(() => summarizeReviewTiming(symRoundParent), /symlinked path/);
+
+  // Symlinked manifest file -> error
+  const symFileParent = makeTempDir(t, 'mrl-timing-symfile-');
+  const extFileDir = makeTempDir(t, 'mrl-timing-extfile-');
+  const extFile = path.join(extFileDir, 'blind-manifest.json');
+  fs.writeFileSync(extFile, JSON.stringify({ phase: 'review', round: 1, durationMs: 1000, results: [] }));
+  fs.mkdirSync(path.join(symFileParent, 'round-1'));
+  fs.symlinkSync(extFile, path.join(symFileParent, 'round-1', 'blind-manifest.json'));
+  assert.throws(() => summarizeReviewTiming(symFileParent), /symlinked path/);
+
+  // Corrupt phase / round / negative durationMs -> error
+  const badPhaseDir = makeTempDir(t, 'mrl-timing-badphase-');
+  fs.mkdirSync(path.join(badPhaseDir, 'round-1'));
+  fs.writeFileSync(
+    path.join(badPhaseDir, 'round-1', 'blind-manifest.json'),
+    JSON.stringify({ phase: 'verify', round: 1, durationMs: 1000, results: [] }),
+  );
+  assert.throws(() => summarizeReviewTiming(badPhaseDir), /unexpected phase/);
+
+  const badRoundDir = makeTempDir(t, 'mrl-timing-badround-');
+  fs.mkdirSync(path.join(badRoundDir, 'round-2'));
+  fs.writeFileSync(
+    path.join(badRoundDir, 'round-2', 'blind-manifest.json'),
+    JSON.stringify({ phase: 'review', round: 1, durationMs: 1000, results: [] }),
+  );
+  assert.throws(() => summarizeReviewTiming(badRoundDir), /unexpected round/);
+
+  const badDurDir = makeTempDir(t, 'mrl-timing-baddur-');
+  fs.mkdirSync(path.join(badDurDir, 'round-1'));
+  fs.writeFileSync(
+    path.join(badDurDir, 'round-1', 'blind-manifest.json'),
+    JSON.stringify({
+      phase: 'review',
+      round: 1,
+      durationMs: -5,
+      results: [{ agent: 'codex', status: 'ok', durationMs: 100 }],
+    }),
+  );
+  assert.throws(() => summarizeReviewTiming(badDurDir), /invalid top-level durationMs/);
 });

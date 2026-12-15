@@ -13,7 +13,7 @@
 - **生产频次分级与反过度补丁**：盲审与质询模板均要求 `Important` 附带真实生产调用入口与发生频次，主控终裁拦截非生产理论极端窗口，避免“补丁套补丁”。
 - **每轮联合审（`scope=both`）+ 可选单侧审**：默认同轮审查源码与测试（报告分 Test / Code 两区），保留 `--scope test` / `--scope code` 满足纯 TDD 场景。
 - **去偏见交叉核实**：将每个 reviewer 首轮漏报的 Critical / Important 打包成脱敏、中立的核实清单并发追问 1 次，查明漏检确认 vs 源码反证，供主控终裁。
-- **版本可追溯**：版本号以 [SKILL.md](SKILL.md) frontmatter 的 `metadata.version` 为单一事实源，runner 在 `detect`/`prepare`/`review`/`verify` 输出及 manifest 中自动附带 `skillVersion`，并写入 PR 评论顶部元信息（每次变更 skill 规则或 runner 行为时按 SemVer 递增 `metadata.version`）。
+- **版本与用时可追溯**：版本号以 [SKILL.md](SKILL.md) frontmatter 的 `metadata.version` 为单一事实源，runner 在 `detect`/`prepare`/`review`/`verify`/`timing` 输出及 manifest 中自动附带 `skillVersion`（每次变更 skill 规则或 runner 行为时按 SemVer 递增 `metadata.version`）；每个 manifest 以单调时钟记录步骤墙钟耗时与单 Agent 耗时，`timing` 子命令可一键聚合每轮盲审/质询及各 Agent 累计用时并直接写入 PR 评论。
 - **零依赖 TypeScript Runner**：[scripts/review-runner.ts](scripts/review-runner.ts) 基于 Node 22+ 原生类型剥离运行，无需 `npm install` 或构建步骤，附带 [scripts/review-runner.test.ts](scripts/review-runner.test.ts) 单元测试。
 
 ## 依赖
