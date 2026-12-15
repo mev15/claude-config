@@ -108,6 +108,22 @@ export interface TimingAgentStepRecord {
   status: ReviewerStatus;
   durationMs: number;
   duration: string;
+  exitCode: number | null;
+  sessionId: string | null;
+  error: string | null;
+}
+
+export interface ReviewErrorRecord {
+  round: number;
+  phase: 'review' | 'verify';
+  phaseLabel: '盲审' | '质询';
+  agent: AgentKind;
+  status: Exclude<ReviewerStatus, 'ok'>;
+  durationMs: number;
+  duration: string;
+  exitCode: number | null;
+  sessionId: string | null;
+  error: string;
 }
 
 export interface TimingPhaseSummary {
@@ -126,6 +142,8 @@ export interface RoundTimingSummary {
   wallClockMs: number;
   wallClock: string;
   markdownLine: string;
+  errors: ReviewErrorRecord[];
+  errorsMarkdown: string | null;
 }
 
 export interface AgentTimingTotals {
@@ -151,6 +169,20 @@ export interface ReviewTimingSummary {
   agents: AgentTimingTotals[];
   rounds: RoundTimingSummary[];
   summaryLine: string;
+  errors: ReviewErrorRecord[];
+  errorsMarkdown: string | null;
+}
+
+export interface TgAlertConfig {
+  enabled: boolean;
+  bot: string | null;
+  bin: string | null;
+}
+
+export interface TgAlertSendResult {
+  attempted: boolean;
+  sent: boolean;
+  reason: string;
 }
 
 export interface GitWorkspaceSnapshot {
@@ -305,6 +337,69 @@ function formatStatusSuffix(status: ReviewerStatus): string {
   if (status === 'rate_limited') return ' 429';
   if (status === 'timeout') return ' timeout';
   return ' error';
+}
+
+export function formatStatusLabel(status: Exclude<ReviewerStatus, 'ok'>): string {
+  if (status === 'rate_limited') return '429 (rate_limited)';
+  if (status === 'timeout') return 'timeout';
+  return 'error';
+}
+
+export function redactSecrets(text: string): string {
+  return text
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+    .replace(/\b(?:sk|pk)-[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
+    .replace(/\b(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{12,}\b/g, '[REDACTED]')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{12,}\b/g, '[REDACTED]')
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED]')
+    .replace(/\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g, '[REDACTED]')
+    .replace(/\bbot\d{6,}:[A-Za-z0-9_-]{20,}\b/g, 'bot[REDACTED]')
+    .replace(/(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, '$1[REDACTED]@');
+}
+
+export function sanitizeErrorForDisplay(
+  raw: string | null | undefined,
+  status: Exclude<ReviewerStatus, 'ok'>,
+  maxLen = 300,
+): string {
+  const fallback =
+    status === 'rate_limited'
+      ? 'Rate limited (HTTP 429 / quota exceeded)'
+      : status === 'timeout'
+        ? 'Timed out waiting for reviewer CLI'
+        : 'Unknown reviewer error';
+  const collapsed = redactSecrets((raw ?? '').replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim());
+  const text = collapsed || fallback;
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+export function formatInlineCode(text: string): string {
+  let maxRun = 0;
+  for (const m of text.matchAll(/`+/g)) {
+    if (m[0].length > maxRun) maxRun = m[0].length;
+  }
+  const fence = '`'.repeat(maxRun + 1);
+  const needsPad = text.startsWith('`') || text.endsWith('`') || text.startsWith(' ') || text.endsWith(' ');
+  return needsPad ? `${fence} ${text} ${fence}` : `${fence}${text}${fence}`;
+}
+
+export function formatErrorDetailLine(err: ReviewErrorRecord, includeRoundPrefix: boolean): string {
+  const prefix = includeRoundPrefix
+    ? `Round ${err.round} · ${err.phaseLabel} · \`${err.agent}\``
+    : `${err.phaseLabel} · \`${err.agent}\``;
+  const exitPart = err.exitCode !== null ? `，\`exit=${err.exitCode}\`` : '';
+  return `- **${prefix}**（\`${formatStatusLabel(err.status)}\`，用时 \`${err.duration}\`${exitPart}）：${formatInlineCode(err.error)}`;
+}
+
+export function formatErrorsMarkdown(
+  errors: ReviewErrorRecord[],
+  heading: string,
+  includeRoundPrefix: boolean,
+): string | null {
+  if (errors.length === 0) return null;
+  const lines = errors.map((e) => formatErrorDetailLine(e, includeRoundPrefix));
+  return `${heading}\n${lines.join('\n')}`;
 }
 
 export function parseAgentList(raw: string): AgentKind[] {
@@ -502,13 +597,44 @@ export function detectAgentConfig(
   // opencode
   const cfgPath = path.join(homeDir, '.config', 'opencode', 'opencode.json');
   const cfg = readJsonSafe(cfgPath);
-  const configuredModel = typeof cfg?.model === 'string' ? cfg.model : null;
-  const effort = typeof cfg?.variant === 'string' ? cfg.variant : null;
+  const rawModel = typeof cfg?.model === 'string' && cfg.model.trim() ? cfg.model.trim() : null;
+  let configuredModel = rawModel;
+  let modelInlineVariant: string | null = null;
+  if (rawModel) {
+    const hashIdx = rawModel.lastIndexOf('#');
+    if (hashIdx > 0 && hashIdx < rawModel.length - 1) {
+      configuredModel = rawModel.slice(0, hashIdx).trim() || rawModel;
+      modelInlineVariant = rawModel.slice(hashIdx + 1).trim() || null;
+    }
+  }
+  const explicitVariant = typeof cfg?.variant === 'string' && cfg.variant.trim() ? cfg.variant.trim() : null;
+  const effort = explicitVariant ?? modelInlineVariant;
   return {
     agent,
     configuredModel,
     effort,
     source: cfgPath,
+  };
+}
+
+export function buildReviewerEnv(
+  agent: AgentKind,
+  configSource: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  if (agent !== 'opencode') return baseEnv;
+  if (baseEnv.OPENCODE_CONFIG_CONTENT !== undefined) return baseEnv;
+  const cfg = readJsonSafe(configSource);
+  const hasWebsearchConfig =
+    cfg !== null &&
+    Object.prototype.hasOwnProperty.call(cfg, 'websearch') &&
+    cfg.websearch !== undefined;
+  if (hasWebsearchConfig) return baseEnv;
+  // Prevent OpenCode headless runs from triggering interactive "Web Search" provider selection forms
+  // when a host has not yet configured `websearch` in opencode.json.
+  return {
+    ...baseEnv,
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({ websearch: { provider: 'random' } }),
   };
 }
 
@@ -1659,6 +1785,7 @@ async function runProcess(params: {
   timeoutSec: number;
   rawStdoutPath: string;
   rawStderrPath: string;
+  env?: NodeJS.ProcessEnv;
 }): Promise<{
   exitCode: number | null;
   timedOut: boolean;
@@ -1669,7 +1796,7 @@ async function runProcess(params: {
   ioError: string | null;
   durationMs: number;
 }> {
-  const { spec, cwd, timeoutSec, rawStdoutPath, rawStderrPath } = params;
+  const { spec, cwd, timeoutSec, rawStdoutPath, rawStderrPath, env } = params;
   const start = performance.now();
 
   let stdoutFd: number;
@@ -1746,6 +1873,7 @@ async function runProcess(params: {
     try {
       child = spawn(spec.command, spec.args, {
         cwd,
+        env: env ?? process.env,
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: true,
       });
@@ -2378,7 +2506,8 @@ async function runSingleReviewer(params: {
       return makeFailureRecord(blockedReason, sandboxMode, 0);
     }
 
-    const proc = await runProcess({ spec, cwd, timeoutSec, rawStdoutPath, rawStderrPath });
+    const reviewerEnv = buildReviewerEnv(agent, config.source, process.env);
+    const proc = await runProcess({ spec, cwd, timeoutSec, rawStdoutPath, rawStderrPath, env: reviewerEnv });
     if (fs.existsSync(codexLastPath)) {
       try {
         assertSubpathContainedNoSymlink(codexLastPath, roundDir);
@@ -2677,6 +2806,209 @@ function getNumberFlag(flags: Record<string, string | boolean>, key: string, fal
   return n;
 }
 
+const DEFAULT_TG_SEND_FALLBACK_PATH = '/usr/local/bin/tg-send';
+const TG_ALERT_TIMEOUT_MS = 15_000;
+const TG_ALERT_MAX_CHARS = 3500;
+
+export function resolveTgAlertConfig(
+  flags: Record<string, string | boolean>,
+  env: NodeJS.ProcessEnv = process.env,
+): TgAlertConfig {
+  let enabled = true;
+  const envToggle = env.MULTI_REVIEW_TG_ALERT?.trim().toLowerCase();
+  if (envToggle === '0' || envToggle === 'false' || envToggle === 'off' || envToggle === 'no') {
+    enabled = false;
+  }
+  if (flags['tg-alert'] !== undefined) {
+    enabled = getBooleanFlag(flags, 'tg-alert');
+  }
+  if (flags['no-tg-alert'] !== undefined && getBooleanFlag(flags, 'no-tg-alert')) {
+    enabled = false;
+  }
+
+  const bot = getStringFlag(flags, 'tg-bot') ?? (env.MULTI_REVIEW_TG_BOT?.trim() || null);
+  const bin = getStringFlag(flags, 'tg-bin') ?? (env.TG_SEND_BIN?.trim() || null);
+  return { enabled, bot, bin };
+}
+
+export function parseRepoSlugFromRemoteUrl(remoteUrl: string): string | null {
+  const trimmed = remoteUrl.trim();
+  if (!trimmed) return null;
+  // Strip credentials if embedded (e.g. https://user:token@github.com/owner/repo.git)
+  const sanitized = trimmed.replace(/^(https?:\/\/)[^/\s@]+@/i, '$1');
+  // Match SCP-style git@host:owner/repo(.git) or URL-style scheme://host/owner/repo(.git)
+  const scpMatch = sanitized.match(/^[^/\s:@]+@[^:\s]+:([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/);
+  if (scpMatch?.[1]) return scpMatch[1];
+  const urlMatch = sanitized.match(/^[a-z][a-z0-9+.-]*:\/\/[^/\s]+\/([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/i);
+  if (urlMatch?.[1]) return urlMatch[1];
+  return null;
+}
+
+function detectRepoContext(cwd: string, repoRoot: string | null): { repoLabel: string; branchLabel: string } {
+  let repoLabel = path.basename(repoRoot ?? cwd) || cwd;
+  try {
+    const remoteUrl = execFileSync('git', ['-C', cwd, 'remote', 'get-url', 'origin'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const slug = parseRepoSlugFromRemoteUrl(remoteUrl);
+    if (slug) repoLabel = slug;
+  } catch {
+    // No origin remote; fall back to directory basename.
+  }
+
+  let branchLabel = 'unknown';
+  try {
+    const branch = execFileSync('git', ['-C', cwd, 'branch', '--show-current'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (branch) {
+      branchLabel = branch;
+    } else {
+      const shortSha = execFileSync('git', ['-C', cwd, 'rev-parse', '--short', 'HEAD'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      if (shortSha) branchLabel = `HEAD@${shortSha}`;
+    }
+  } catch {
+    // Ignore git branch detection failures.
+  }
+
+  return { repoLabel, branchLabel };
+}
+
+export function buildTgAlertMessage(params: {
+  manifest: RunManifest;
+  manifestPath: string;
+  manifestWriteError: string | null;
+  repoLabel: string;
+  branchLabel: string;
+}): string | null {
+  const { manifest, manifestPath, manifestWriteError, repoLabel, branchLabel } = params;
+  const failedResults = manifest.results.filter((r) => r.status !== 'ok');
+  if (failedResults.length === 0 && !manifest.workspaceMutated && !manifestWriteError) {
+    return null;
+  }
+
+  const phaseLabel = manifest.phase === 'review' ? '盲审' : '质询';
+  const totalCount = manifest.requestedReviewers.length;
+  let outcome: string;
+  if (manifest.workspaceMutated) {
+    outcome = '工作区被改动(已中止, exit=3)';
+  } else if (manifestWriteError) {
+    outcome = 'Manifest 写入失败(exit=1)';
+  } else if (!manifest.sufficient) {
+    outcome = `阻断中止(${manifest.succeededCount}/${totalCount} 成功, 低于门禁 ${manifest.minRequiredSuccess}, exit=2)`;
+  } else {
+    outcome = `部分降级(${manifest.succeededCount}/${totalCount} 成功, 继续执行)`;
+  }
+
+  const lines: string[] = [
+    '🚨 [multi-review-loop 异常报警]',
+    `仓库: ${repoLabel} (分支: ${branchLabel})`,
+    `阶段: Round ${manifest.round} ${phaseLabel} | 主控: ${manifest.host ?? 'none'} | 结果: ${outcome}`,
+  ];
+
+  if (failedResults.length > 0) {
+    lines.push('异常明细:');
+    for (const rec of failedResults) {
+      const status = rec.status as Exclude<ReviewerStatus, 'ok'>;
+      const exitPart = rec.exitCode !== null ? `, exit=${rec.exitCode}` : '';
+      const detail = sanitizeErrorForDisplay(rec.error, status, 240);
+      lines.push(`- ${rec.agent} [${formatStatusLabel(status)}] (${formatDuration(rec.durationMs)}${exitPart}): ${detail}`);
+    }
+  }
+
+  if (manifest.workspaceMutated) {
+    const shown = manifest.mutatedFiles.slice(0, 10).join(', ');
+    const more = manifest.mutatedFiles.length > 10 ? ` (+${manifest.mutatedFiles.length - 10} more)` : '';
+    lines.push(`工作区改动: ${shown}${more}`);
+  }
+
+  if (manifestWriteError) {
+    lines.push(`Manifest 错误: ${redactSecrets(manifestWriteError).slice(0, 240)}`);
+  }
+
+  lines.push(`Manifest: ${manifestPath}`);
+
+  const text = lines.join('\n');
+  if (text.length <= TG_ALERT_MAX_CHARS) return text;
+  return `${text.slice(0, TG_ALERT_MAX_CHARS - 13).trimEnd()}\n…(truncated)`;
+}
+
+function resolveTgSendBinary(explicitBin: string | null, env: NodeJS.ProcessEnv = process.env): string | null {
+  if (explicitBin) {
+    if (explicitBin.includes(path.sep)) {
+      return fs.existsSync(explicitBin) ? explicitBin : null;
+    }
+    try {
+      return execFileSync('which', [explicitBin], { encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const found = execFileSync('which', ['tg-send'], { encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    if (found) return found;
+  } catch {
+    // Fall back to standard install path (e.g. systemd environments with minimal PATH).
+  }
+  if (fs.existsSync(DEFAULT_TG_SEND_FALLBACK_PATH)) {
+    return DEFAULT_TG_SEND_FALLBACK_PATH;
+  }
+  return null;
+}
+
+export async function sendTgAlertIfNeeded(params: {
+  config: TgAlertConfig;
+  manifest: RunManifest;
+  manifestPath: string;
+  manifestWriteError: string | null;
+  cwd: string;
+  repoRoot: string | null;
+  env?: NodeJS.ProcessEnv;
+}): Promise<TgAlertSendResult> {
+  const { config, manifest, manifestPath, manifestWriteError, cwd, repoRoot, env = process.env } = params;
+  if (!config.enabled) {
+    return { attempted: false, sent: false, reason: 'disabled' };
+  }
+
+  const { repoLabel, branchLabel } = detectRepoContext(cwd, repoRoot);
+  const message = buildTgAlertMessage({
+    manifest,
+    manifestPath,
+    manifestWriteError,
+    repoLabel,
+    branchLabel,
+  });
+  if (!message) {
+    return { attempted: false, sent: false, reason: 'no_errors' };
+  }
+
+  const binPath = resolveTgSendBinary(config.bin, env);
+  if (!binPath) {
+    console.error('WARNING: tg-send binary not found; skipping Telegram alert');
+    return { attempted: false, sent: false, reason: 'binary_not_found' };
+  }
+
+  const args = config.bot ? ['-b', config.bot, message] : [message];
+  try {
+    await execFileAsync(binPath, args, {
+      env,
+      timeout: TG_ALERT_TIMEOUT_MS,
+      maxBuffer: 1024 * 1024,
+    });
+    return { attempted: true, sent: true, reason: 'ok' };
+  } catch (err) {
+    const stderr = (err as { stderr?: string | Buffer }).stderr?.toString('utf8')?.trim() ?? '';
+    const errMsg = stderr || (err instanceof Error ? err.message : String(err));
+    console.error(`WARNING: Failed to send Telegram alert via ${binPath}: ${redactSecrets(errMsg).slice(0, 300)}`);
+    return { attempted: true, sent: false, reason: redactSecrets(errMsg).slice(0, 300) };
+  }
+}
+
 function printHelp(): void {
   console.log(`multi-review-loop review-runner (skill v${readSkillVersion()})
 Usage: node --experimental-strip-types --no-warnings review-runner.ts <command> [options]
@@ -2684,8 +3016,8 @@ Usage: node --experimental-strip-types --no-warnings review-runner.ts <command> 
 Commands:
   detect   --host <agent> [--reviewers <csv>] [--allow-self]
   prepare  --review-dir <dir> --base <ref> [--head <ref>] [--include-working-tree] [--scope both|test|code] [--cwd <dir>]
-  review   --review-dir <dir> --round <N> --prompt-file <path> (--host <agent> | --reviewers <csv>) [--allow-self] [--allow-unsafe-readonly] [--timeout-sec 1200] [--cwd <dir>]
-  verify   --review-dir <dir> --round <N> --prompts-dir <dir> [--host <agent>] [--min-success <N>] [--allow-unsafe-readonly] [--timeout-sec 1200] [--cwd <dir>]
+  review   --review-dir <dir> --round <N> --prompt-file <path> (--host <agent> | --reviewers <csv>) [--allow-self] [--allow-unsafe-readonly] [--timeout-sec 1200] [--no-tg-alert] [--tg-bot <name>] [--cwd <dir>]
+  verify   --review-dir <dir> --round <N> --prompts-dir <dir> [--host <agent>] [--min-success <N>] [--allow-unsafe-readonly] [--timeout-sec 1200] [--no-tg-alert] [--tg-bot <name>] [--cwd <dir>]
   timing   --review-dir <dir>
 
 Exit codes:
@@ -2845,6 +3177,7 @@ async function handleReview(flags: Record<string, string | boolean>): Promise<nu
   const allowUnsafeReadonly = getBooleanFlag(flags, 'allow-unsafe-readonly');
   const timeoutSec = getNumberFlag(flags, 'timeout-sec', DEFAULT_TIMEOUT_SEC);
   const cwd = path.resolve(getStringFlag(flags, 'cwd') ?? process.cwd());
+  const tgAlertConfig = resolveTgAlertConfig(flags);
 
   let host: AgentKind | null = null;
   if (hostRaw) {
@@ -2970,6 +3303,15 @@ async function handleReview(flags: Record<string, string | boolean>): Promise<nu
     }
   }
 
+  await sendTgAlertIfNeeded({
+    config: tgAlertConfig,
+    manifest,
+    manifestPath,
+    manifestWriteError,
+    cwd,
+    repoRoot: beforeSnap.repoRoot,
+  });
+
   console.log(JSON.stringify({ manifestPath, manifestWriteError, ...manifest }, null, 2));
 
   if (workspaceMutated) return 3;
@@ -2986,6 +3328,7 @@ async function handleVerify(flags: Record<string, string | boolean>): Promise<nu
   const allowUnsafeReadonly = getBooleanFlag(flags, 'allow-unsafe-readonly');
   const timeoutSec = getNumberFlag(flags, 'timeout-sec', DEFAULT_TIMEOUT_SEC);
   const cwd = path.resolve(getStringFlag(flags, 'cwd') ?? process.cwd());
+  const tgAlertConfig = resolveTgAlertConfig(flags);
 
   let host: AgentKind | null = null;
   if (hostRaw) {
@@ -3106,6 +3449,15 @@ async function handleVerify(flags: Record<string, string | boolean>): Promise<nu
     console.error(`ERROR: ${manifestWriteError}`);
   }
 
+  await sendTgAlertIfNeeded({
+    config: tgAlertConfig,
+    manifest,
+    manifestPath,
+    manifestWriteError,
+    cwd,
+    repoRoot: beforeSnap.repoRoot,
+  });
+
   console.log(JSON.stringify({ manifestPath, manifestWriteError, ...manifest }, null, 2));
 
   if (workspaceMutated) return 3;
@@ -3173,11 +3525,20 @@ function parsePhaseManifest(params: {
       );
     }
     const durationMs = Math.round(rec.durationMs);
+    const exitCode =
+      typeof rec.exitCode === 'number' && Number.isInteger(rec.exitCode) ? rec.exitCode : null;
+    const sessionId =
+      typeof rec.sessionId === 'string' && rec.sessionId.trim() ? rec.sessionId.trim() : null;
+    const error =
+      typeof rec.error === 'string' && rec.error.trim() ? rec.error.trim() : null;
     results.push({
       agent: rec.agent,
       status: rec.status,
       durationMs,
       duration: formatDuration(durationMs),
+      exitCode,
+      sessionId,
+      error,
     });
   }
 
@@ -3329,6 +3690,29 @@ export function summarizeReviewTiming(reviewDir: string): ReviewTimingSummary {
       for (const rec of verify.results) recordAgent(rec, 'verify');
     }
 
+    const roundErrors: ReviewErrorRecord[] = [];
+    const collectPhaseErrors = (phaseSummary: TimingPhaseSummary | null, phase: 'review' | 'verify') => {
+      if (!phaseSummary) return;
+      const phaseLabel = phase === 'review' ? '盲审' : '质询';
+      for (const rec of phaseSummary.results) {
+        if (rec.status === 'ok') continue;
+        roundErrors.push({
+          round: cand.round,
+          phase,
+          phaseLabel,
+          agent: rec.agent,
+          status: rec.status,
+          durationMs: rec.durationMs,
+          duration: rec.duration,
+          exitCode: rec.exitCode,
+          sessionId: rec.sessionId,
+          error: sanitizeErrorForDisplay(rec.error, rec.status),
+        });
+      }
+    };
+    collectPhaseErrors(blind, 'review');
+    collectPhaseErrors(verify, 'verify');
+
     const wallClockMs = (blind?.durationMs ?? 0) + (verify?.durationMs ?? 0);
     const parts = [blind?.markdown, verify?.markdown].filter((p): p is string => Boolean(p));
     rounds.push({
@@ -3338,12 +3722,17 @@ export function summarizeReviewTiming(reviewDir: string): ReviewTimingSummary {
       wallClockMs,
       wallClock: formatDuration(wallClockMs),
       markdownLine: `- **本轮用时**：${parts.join('｜')}`,
+      errors: roundErrors,
+      errorsMarkdown: formatErrorsMarkdown(roundErrors, '#### 本轮异常明细', false),
     });
   }
 
   if (rounds.length === 0) {
     throw new Error(`No review/verify manifest files found under "${resolvedDir}"`);
   }
+
+  const allErrors = rounds.flatMap((r) => r.errors);
+  const errorsMarkdown = formatErrorsMarkdown(allErrors, '### 审查异常明细', true);
 
   const totalWallClockMs = rounds.reduce((sum, r) => sum + r.wallClockMs, 0);
   const totalWallClock = formatDuration(totalWallClockMs);
@@ -3386,6 +3775,8 @@ export function summarizeReviewTiming(reviewDir: string): ReviewTimingSummary {
     agents,
     rounds,
     summaryLine,
+    errors: allErrors,
+    errorsMarkdown,
   };
 }
 
