@@ -2,7 +2,7 @@
 name: multi-review-loop
 description: "Use when code and/or tests are ready for independent multi-agent blind review. Automatically picks the other 3 external agents (from Claude/Codex/AGY/OpenCode) to blind-review in parallel, de-biased cross-checks missed Critical/Important findings, fixes in a loop, and posts one consolidated round-by-round PR comment. Triggers on 'multi review', '多模型 review', '多 agent review', '会审', '/multi-review-loop'."
 metadata:
-  version: "1.2.0"
+  version: "1.2.1"
 ---
 
 # Multi-Review Loop
@@ -20,6 +20,7 @@ metadata:
    - Linux 主机存在可用 `bwrap` 时，runner 自动用 `bwrap --ro-bind` 将目标仓库根目录、`.git` common dir 及 `$REVIEW_DIR` 内核级只读挂载包裹 `claude` / `agy` / `opencode`（并对 `opencode` 注入 `--standalone` 防止工具调用逃逸至宿主机后台守护进程）；
    - 无 `bwrap` 环境（如 macOS 或嵌套沙箱）下，`codex` 与 `claude` 继续以 CLI 只读约束运行，而 `agy` / `opencode` 默认 fail-closed 标记为 `unavailable` 并按最低成功数门禁处理（仅当用户明确传入 `--allow-unsafe-readonly` 时才放行）；
    - 所有平台均由 runner 在前后对 git 仓库身份、`HEAD` 与工作区文件哈希做强快照校验（fail-closed），任何变动立即以退出码 `3` 报错中止；`prepare` 会通过 `.multi-review-session.json` 标识校验目录归属，拒绝在仓库根目录或非空外部目录执行破坏性清理。
+   - **单点查证边界（禁止全量扫描/重脚本）**：外部 reviewer 仅允许静态源码 / `git` 阅读与针对 diff 涉及对象的**秒级单点只读核验**（如单个合约/区块/交易的 `cast call`、`debug_traceCall` 或窄窗口只读查询），**严禁**执行全量扫链、全历史事件拉取、批量遍历全量合约/市场的重算脚本、运行构建或测试套件（如 `cargo test` / `npm test`），或任何预计耗时超过 30 秒的重型命令；无法通过单点核验覆盖的全量风险，直接基于源码推论标注交由主控取证。
 4. **容错底线（至少 2 个成功）与异常可观测**：
    - 多模型审查时，若 1 个 reviewer 遇 429 / 超时 / 异常，**本轮先用其余 2 个成功模型继续**，并在 PR 评论对应列明确标注 `⚠️ <原因>` 且在「本轮异常明细」中如实写明具体错误原因；
    - 若成功数 `< 2`（只剩 1 个或 0 个），runner 返回退出码 `2`，**立即报错中止并汇报用户**（绝不静默降级或用内部代理顶替），除非本次明确指定了单模型审查（`--reviewers <one>`）；
@@ -96,6 +97,10 @@ $RUN_TS prepare \
 你是一名独立的高级代码与测试审查专家。请对以下 git diff 进行彻底、客观的只读审查。
 严禁修改任何文件，只输出审查报告。
 
+工具与查证红线（严格执行，避免超时）：
+- **允许**：读取仓库源码 / `git` 历史，以及针对 diff 明确涉及的个别合约/区块/交易做**秒级单点只读核验**（如单个地址的 `cast call` / `debug_traceCall` / 窄窗口 `eth_getLogs`）。
+- **严禁**：全量扫链（如拉取全历史事件、扫描全量市场/合约/oracle 列表）、自写脚本批量遍历或重算全量数据、执行构建或测试套件（如 `cargo test` / `npm test`），或任何预计耗时超过 30 秒的重型命令。无法在单点核验内证实的全量风险，直接基于源码推理写明假设与证据，交由主控取证，绝不自行跑批量扫描。
+
 - Diff 文件（展开后的绝对路径）：<REVIEW_DIR>/input.diff
 - Case 文档目录（如有）：<REVIEW_DIR>/cases/
 
@@ -128,6 +133,7 @@ $RUN_TS prepare \
 
 ```text
 你是一名独立的高级代码与测试审查专家。这是 Round <N> 全员复审（只读，严禁修改任何文件）。
+严守工具与查证红线：仅允许源码 / `git` 阅读与针对 diff 涉及对象的秒级单点只读核验（如单个地址的 `cast call` / `debug_traceCall`），**严禁全量扫链、批量遍历全量合约/市场的重算脚本、执行构建/测试套件或任何超过 30 秒的重型命令**；全量假设直接基于源码标注交由主控取证。
 
 - 最新 Diff 文件：<REVIEW_DIR>/input.diff
 - 上轮已修复摘要：
@@ -176,6 +182,7 @@ $RUN_TS review \
 ```text
 请以只读方式回到仓库源码，逐条独立核实以下假设是否成立（严禁修改任何文件）。
 不要臆测，必须结合**仓库真实生产调用入口、实际运行环境与类型约束**给出结论：既要核实逻辑是否存在，也要核实生产路径是否可达及发生频次。
+严守工具与查证红线：仅允许源码 / `git` 阅读与针对待核实对象的秒级单点只读核验（如单个地址的 `cast call` / `debug_traceCall`），**严禁全量扫链、批量遍历全量合约/市场的重算脚本、执行构建/测试套件或任何超过 30 秒的重型命令**；全量假设直接基于源码标注交由主控核实。
 
 待核实清单：
 1. [ID: R1-2] 位置：`src/state.rs:80-110`
