@@ -622,18 +622,26 @@ export function buildReviewerEnv(
   configSource: string,
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
-  if (agent !== 'opencode') return baseEnv;
-  if (baseEnv.OPENCODE_CONFIG_CONTENT !== undefined) return baseEnv;
+  // Default OPENVIKING_AUTO_CAPTURE=0 for headless external reviewer runs so persisted
+  // session transcripts (needed by local token-usage collectors) do not trigger host
+  // memory hooks (Stop / SessionEnd) to ingest blind-review sessions into long-term memory.
+  const nextEnv: NodeJS.ProcessEnv =
+    baseEnv.OPENVIKING_AUTO_CAPTURE !== undefined
+      ? baseEnv
+      : { ...baseEnv, OPENVIKING_AUTO_CAPTURE: '0' };
+
+  if (agent !== 'opencode') return nextEnv;
+  if (nextEnv.OPENCODE_CONFIG_CONTENT !== undefined) return nextEnv;
   const cfg = readJsonSafe(configSource);
   const hasWebsearchConfig =
     cfg !== null &&
     Object.prototype.hasOwnProperty.call(cfg, 'websearch') &&
     cfg.websearch !== undefined;
-  if (hasWebsearchConfig) return baseEnv;
+  if (hasWebsearchConfig) return nextEnv;
   // Prevent OpenCode headless runs from triggering interactive "Web Search" provider selection forms
   // when a host has not yet configured `websearch` in opencode.json.
   return {
-    ...baseEnv,
+    ...nextEnv,
     OPENCODE_CONFIG_CONTENT: JSON.stringify({ websearch: { provider: 'random' } }),
   };
 }
@@ -670,7 +678,6 @@ export function buildInvocation(options: {
         'exec',
         '-s',
         'read-only',
-        '--ephemeral',
         '--skip-git-repo-check',
         '--json',
         '-o',
@@ -691,7 +698,6 @@ export function buildInvocation(options: {
         'plan',
         '--disallowedTools',
         'Edit,Write,NotebookEdit',
-        '--no-session-persistence',
         '--output-format',
         'stream-json',
         '--verbose',

@@ -2,7 +2,7 @@
 name: design-review
 description: "Use before writing code when an architecture, feature, refactor, or bug-fix design proposal needs an independent single-round external review by Codex or Claude. Automatically picks a non-self reviewer (Claude -> Codex, Codex -> Claude, AGY/OpenCode -> Codex by default), checks proposal assumptions against repository code in read-only mode, and lets the host agent revise the design once without multi-round loops. Triggers on 'design review', '方案评审', '设计评审', '审一下方案', '让 codex 审方案', '让 claude 审方案', '/design-review'."
 metadata:
-  version: "1.0.0"
+  version: "1.0.1"
 ---
 
 # Design Review
@@ -121,9 +121,8 @@ chmod 0700 "$REVIEW_DIR" && echo "$REVIEW_DIR"
 **使用 Codex：**
 
 ```bash
-codex exec \
+OPENVIKING_AUTO_CAPTURE=0 codex exec \
   -s read-only \
-  --ephemeral \
   --skip-git-repo-check \
   -o "$REVIEW_DIR/review.md" \
   - < "$REVIEW_DIR/prompt.txt"
@@ -132,14 +131,15 @@ codex exec \
 **使用 Claude：**
 
 ```bash
-claude -p \
+OPENVIKING_AUTO_CAPTURE=0 claude -p \
   --permission-mode plan \
   --disallowedTools Edit,Write,NotebookEdit \
-  --no-session-persistence \
   --add-dir "$REVIEW_DIR" \
   < "$REVIEW_DIR/prompt.txt" \
   > "$REVIEW_DIR/review.md"
 ```
+
+> 注：保留默认本地会话落盘（不加 `--ephemeral` / `--no-session-persistence`），以便本地 Token 用量统计工具完整采集外部方案评审消耗；前置 `OPENVIKING_AUTO_CAPTURE=0` 避免外部只读审稿子会话触发宿主记忆插件自动入库。
 
 执行完成后检查：
 1. 命令退出码为 `0` 且 `$REVIEW_DIR/review.md` 非空；若遇 429、认证失败或超时，**直接停止并向用户报错**（不要静默改用内部代理或自审）。
