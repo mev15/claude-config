@@ -297,7 +297,6 @@ test('buildInvocation produces exact read-only argv arrays with zero model/effor
       'exec',
       '-s',
       'read-only',
-      '--ephemeral',
       '--skip-git-repo-check',
       '--json',
       '-o',
@@ -306,6 +305,7 @@ test('buildInvocation produces exact read-only argv arrays with zero model/effor
     ],
     outputFile,
   });
+  assert.equal(codex.args.includes('--ephemeral'), false);
 
   const claude = buildInvocation({ agent: 'claude', prompt: 'Review diff', reviewDir, outputFile, timeoutSec: 300 });
   assert.deepEqual(claude, {
@@ -317,7 +317,6 @@ test('buildInvocation produces exact read-only argv arrays with zero model/effor
       'plan',
       '--disallowedTools',
       'Edit,Write,NotebookEdit',
-      '--no-session-persistence',
       '--output-format',
       'stream-json',
       '--verbose',
@@ -327,6 +326,7 @@ test('buildInvocation produces exact read-only argv arrays with zero model/effor
       'Review diff',
     ],
   });
+  assert.equal(claude.args.includes('--no-session-persistence'), false);
 
   const agy = buildInvocation({ agent: 'agy', prompt: 'Review diff', reviewDir, outputFile, timeoutSec: 300 });
   assert.deepEqual(agy, {
@@ -1632,20 +1632,35 @@ test('detectAgentConfig parses opencode model#variant and buildReviewerEnv injec
 
   const envInjected = buildReviewerEnv('opencode', ocCfgPath, { PATH: '/usr/bin' });
   assert.equal(envInjected.OPENCODE_CONFIG_CONTENT, JSON.stringify({ websearch: { provider: 'random' } }));
+  assert.equal(envInjected.OPENVIKING_AUTO_CAPTURE, '0');
 
-  // 2. Non-opencode agent -> untouched
-  const envClaude = buildReviewerEnv('claude', ocCfgPath, { PATH: '/usr/bin' });
-  assert.equal(envClaude.OPENCODE_CONFIG_CONTENT, undefined);
+  // 2. Non-opencode agents -> OPENCODE_CONFIG_CONTENT untouched, OPENVIKING_AUTO_CAPTURE=0 injected by default
+  for (const agent of ['claude', 'codex', 'agy'] as const) {
+    const envAgent = buildReviewerEnv(agent, ocCfgPath, { PATH: '/usr/bin' });
+    assert.equal(envAgent.OPENCODE_CONFIG_CONTENT, undefined);
+    assert.equal(envAgent.OPENVIKING_AUTO_CAPTURE, '0');
+  }
 
-  // 3. Explicit websearch: false or provider in opencode.json -> untouched
+  // 3. Explicit websearch: false or provider in opencode.json -> OPENCODE_CONFIG_CONTENT untouched, OPENVIKING_AUTO_CAPTURE=0 still set
   fs.writeFileSync(ocCfgPath, JSON.stringify({ model: 'deepseek/deepseek-flash', variant: 'high', websearch: false }));
-  assert.equal(buildReviewerEnv('opencode', ocCfgPath, { PATH: '/usr/bin' }).OPENCODE_CONFIG_CONTENT, undefined);
+  const envWsFalse = buildReviewerEnv('opencode', ocCfgPath, { PATH: '/usr/bin' });
+  assert.equal(envWsFalse.OPENCODE_CONFIG_CONTENT, undefined);
+  assert.equal(envWsFalse.OPENVIKING_AUTO_CAPTURE, '0');
   fs.writeFileSync(ocCfgPath, JSON.stringify({ model: 'deepseek/deepseek-flash', websearch: { provider: 'exa' } }));
-  assert.equal(buildReviewerEnv('opencode', ocCfgPath, { PATH: '/usr/bin' }).OPENCODE_CONFIG_CONTENT, undefined);
+  const envWsExa = buildReviewerEnv('opencode', ocCfgPath, { PATH: '/usr/bin' });
+  assert.equal(envWsExa.OPENCODE_CONFIG_CONTENT, undefined);
+  assert.equal(envWsExa.OPENVIKING_AUTO_CAPTURE, '0');
 
-  // 4. Caller already supplied OPENCODE_CONFIG_CONTENT -> untouched
-  const preset = { PATH: '/usr/bin', OPENCODE_CONFIG_CONTENT: '{"websearch":false}' };
-  assert.equal(buildReviewerEnv('opencode', path.join(ocDir, 'missing.json'), preset), preset);
+  // 4. Caller already supplied OPENCODE_CONFIG_CONTENT -> preserved while injecting OPENVIKING_AUTO_CAPTURE=0
+  const presetOcOnly = { PATH: '/usr/bin', OPENCODE_CONFIG_CONTENT: '{"websearch":false}' };
+  const resolvedOcOnly = buildReviewerEnv('opencode', path.join(ocDir, 'missing.json'), presetOcOnly);
+  assert.equal(resolvedOcOnly.OPENCODE_CONFIG_CONTENT, '{"websearch":false}');
+  assert.equal(resolvedOcOnly.OPENVIKING_AUTO_CAPTURE, '0');
+
+  // 5. Caller explicitly supplied OPENVIKING_AUTO_CAPTURE -> never overwritten (and reference-equal when no mutation needed)
+  const presetBoth = { PATH: '/usr/bin', OPENCODE_CONFIG_CONTENT: '{"websearch":false}', OPENVIKING_AUTO_CAPTURE: '1' };
+  assert.equal(buildReviewerEnv('opencode', path.join(ocDir, 'missing.json'), presetBoth), presetBoth);
+  assert.equal(buildReviewerEnv('claude', ocCfgPath, presetBoth), presetBoth);
 });
 
 test('resolveTgAlertConfig and buildTgAlertMessage cover flags, env toggles, partial/insufficient/mutation cases', () => {
