@@ -1,13 +1,13 @@
 ---
 name: design-review
-description: "Use before writing code when an architecture, feature, refactor, or bug-fix design proposal needs an independent single-round external review by Codex or Claude. Automatically picks a non-self reviewer (Claude -> Codex, Codex -> Claude, AGY/OpenCode -> Codex by default), checks proposal assumptions against repository code in read-only mode, and lets the host agent revise the design once without multi-round loops. Triggers on 'design review', '方案评审', '设计评审', '审一下方案', '让 codex 审方案', '让 claude 审方案', '/design-review'."
+description: "Use before writing code when an architecture, feature, refactor, or bug-fix design proposal needs an independent single-round external review by Claude or Codex. Automatically picks a non-self reviewer (Claude -> Codex, Codex -> Claude, AGY/OpenCode -> Claude by default), checks proposal assumptions against repository code in read-only mode, and lets the host agent revise the design once without multi-round loops. Triggers on 'design review', '方案评审', '设计评审', '审一下方案', '让 claude 审方案', '让 codex 审方案', '/design-review'."
 metadata:
-  version: "1.0.1"
+  version: "1.1.0"
 ---
 
 # Design Review
 
-写代码前的单模型、单轮外部方案评审。由当前主控 Agent 起草方案后，自动调用另一个异构外部 Agent（`codex` 或 `claude`）以只读模式结合仓库现行源码挑刺 1 轮；主控对每条反馈回源码独立取证后自行修订方案，并将需要人工权衡的 Trade-off 清晰呈现给用户，**不做多轮往返循环**。
+写代码前的单模型、单轮外部方案评审。由当前主控 Agent 起草方案后，自动调用另一个异构外部 Agent（`claude` 或 `codex`）以只读模式结合仓库现行源码挑刺 1 轮；主控对每条反馈回源码独立取证后自行修订方案，并将需要人工权衡的 Trade-off 清晰呈现给用户，**不做多轮往返循环**。
 
 **Announce at start:** "I'm using the design-review skill for a single-round external design review."
 
@@ -18,7 +18,7 @@ metadata:
    |---|---|---|
    | Claude Code | `codex` | 严禁自审 |
    | Codex CLI | `claude` | 严禁自审 |
-   | AGY / OpenCode | `codex` | 用户显式指定“用 Claude 审”时切换为 `claude` |
+   | AGY / OpenCode | `claude` | 用户显式指定“用 Codex 审”时切换为 `codex` |
    - 除非用户明确要求，严禁让当前主控 Agent 审自己起草的方案，也严禁在外部 CLI 失败/超时时静默用内部 subagent 顶替。
 2. **尊重默认模型与 Effort**：严禁通过命令行参数覆写 `codex` / `claude` 的默认模型或降低其默认 reasoning effort。
 3. **只读隔离与单点查证红线**：
@@ -32,7 +32,7 @@ metadata:
 ```text
 建独占目录 & 写 proposal.md（含目标 / 约束 / Non-Goals / 方案）
   ↓
-单次只读调用外部 Agent（codex 或 claude，1 轮）
+单次只读调用外部 Agent（claude 或 codex，1 轮）
   ↓
 主控读 review.md → 回源码逐条核验 → 修订方案 / 过滤误报 / 提炼待拍板 Trade-off
   ↓
@@ -118,16 +118,6 @@ chmod 0700 "$REVIEW_DIR" && echo "$REVIEW_DIR"
 
 若当前目录在 git 仓库内，先记录调用前的 `git status --short` 作为基线，再按选定的外部 Agent 执行单次只读调用（Bash 超时设为 **600 秒 / 10 分钟**）：
 
-**使用 Codex：**
-
-```bash
-OPENVIKING_AUTO_CAPTURE=0 codex exec \
-  -s read-only \
-  --skip-git-repo-check \
-  -o "$REVIEW_DIR/review.md" \
-  - < "$REVIEW_DIR/prompt.txt"
-```
-
 **使用 Claude：**
 
 ```bash
@@ -137,6 +127,16 @@ OPENVIKING_AUTO_CAPTURE=0 claude -p \
   --add-dir "$REVIEW_DIR" \
   < "$REVIEW_DIR/prompt.txt" \
   > "$REVIEW_DIR/review.md"
+```
+
+**使用 Codex：**
+
+```bash
+OPENVIKING_AUTO_CAPTURE=0 codex exec \
+  -s read-only \
+  --skip-git-repo-check \
+  -o "$REVIEW_DIR/review.md" \
+  - < "$REVIEW_DIR/prompt.txt"
 ```
 
 > 注：保留默认本地会话落盘（不加 `--ephemeral` / `--no-session-persistence`），以便本地 Token 用量统计工具完整采集外部方案评审消耗；前置 `OPENVIKING_AUTO_CAPTURE=0` 避免外部只读审稿子会话触发宿主记忆插件自动入库。
@@ -163,7 +163,7 @@ OPENVIKING_AUTO_CAPTURE=0 claude -p \
 完成后将修订版方案保存到 `$REVIEW_DIR/proposal-final.md`（若原方案本身是仓库内/指定路径的文档，则按用户意图同步更新或等待确认后更新），并在对话中直接交付以下格式汇报（不跑第 2 轮）：
 
 ```markdown
-## Design Review 汇总（外部审稿：<codex | claude>）
+## Design Review 汇总（外部审稿：<claude | codex>）
 
 | ID | 类别 | 评审要点 | 处置 | 核验依据 / 处理说明 |
 |---|---|---|---|---|
@@ -194,7 +194,7 @@ OPENVIKING_AUTO_CAPTURE=0 claude -p \
 
 | 问题 | 处理 |
 |---|---|
-| 外部 CLI 报 429 / 认证失败 / 命令不存在 | 停止并向用户汇报具体错误；询问是否切换另一外部 CLI（`codex` ↔ `claude`）或稍后重试，不静默自审 |
+| 外部 CLI 报 429 / 认证失败 / 命令不存在 | 停止并向用户汇报具体错误；询问是否切换另一外部 CLI（`claude` ↔ `codex`）或稍后重试，不静默自审 |
 | 调用超过 600 秒超时 | 精简 `$REVIEW_DIR/proposal.md` 或拆分过大方案后重试，并检查是否触发了重型外部命令 |
 | `review.md` 为空或格式未按三区分段 | 直接读取原始输出人工整理处置表，必要时汇报原始报错；不凭空编造评审结论 |
 | 仓库内有意外文件改动 | 立即停止，运行 `git status` / `git diff` 汇报用户，不继续修订方案 |
