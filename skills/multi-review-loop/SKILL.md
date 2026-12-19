@@ -2,7 +2,7 @@
 name: multi-review-loop
 description: "Use when code and/or tests are ready for independent multi-agent blind review. Automatically picks the other 3 external agents (from Claude/Codex/AGY/OpenCode) to blind-review in parallel, de-biased cross-checks missed Critical/Important findings, fixes in a loop, and posts one consolidated round-by-round PR comment. Triggers on 'multi review', '多模型 review', '多 agent review', '会审', '/multi-review-loop'."
 metadata:
-  version: "1.2.2"
+  version: "1.2.3"
 ---
 
 # Multi-Review Loop
@@ -150,7 +150,7 @@ $RUN_TS prepare \
 输出格式同 Round 1（分为 `## Test Findings` 与 `## Code Findings`，每项含 ID / Severity / Origin / Location / Root Cause / Trigger & Evidence / Suggested Fix）。
 ```
 
-执行并发盲审（所有 3 个外部 reviewer 并发跑，默认单模型 1200s 超时）：
+执行并发盲审（所有 3 个外部 reviewer 并发跑，默认单模型 2400s 超时）：
 
 ```bash
 $RUN_TS review \
@@ -158,7 +158,7 @@ $RUN_TS review \
   --review-dir "$REVIEW_DIR" \
   --round <N> \
   --prompt-file "$REVIEW_DIR/round-<N>/prompt-blind.txt" \
-  --timeout-sec 1200
+  --timeout-sec 2400
 ```
 
 检查退出码与输出的 `blind-manifest.json`：
@@ -206,7 +206,7 @@ $RUN_TS verify \
   --review-dir "$REVIEW_DIR" \
   --round <N> \
   --prompts-dir "$REVIEW_DIR/round-<N>/verify-prompts" \
-  --timeout-sec 1200
+  --timeout-sec 2400
 ```
 
 读取 `$REVIEW_DIR/round-<N>/verify-<agent>.md`，将每个未报 reviewer 的核实结果填回该条 Finding 的矩阵（统一使用「阶段 emoji + 级别文字」格式）：

@@ -195,7 +195,7 @@ export interface GitWorkspaceSnapshot {
 }
 
 const SESSION_MARKER_FILE = '.multi-review-session.json';
-const DEFAULT_TIMEOUT_SEC = 1200;
+export const DEFAULT_TIMEOUT_SEC = 2400;
 const KILL_GRACE_MS = 5000;
 const MAX_MEMORY_CAPTURE_BYTES = 16 * 1024 * 1024;
 const MAX_SINGLE_LINE_BYTES = 2 * 1024 * 1024;
@@ -3022,8 +3022,8 @@ Usage: node --experimental-strip-types --no-warnings review-runner.ts <command> 
 Commands:
   detect   --host <agent> [--reviewers <csv>] [--allow-self]
   prepare  --review-dir <dir> --base <ref> [--head <ref>] [--include-working-tree] [--scope both|test|code] [--cwd <dir>]
-  review   --review-dir <dir> --round <N> --prompt-file <path> (--host <agent> | --reviewers <csv>) [--allow-self] [--allow-unsafe-readonly] [--timeout-sec 1200] [--no-tg-alert] [--tg-bot <name>] [--cwd <dir>]
-  verify   --review-dir <dir> --round <N> --prompts-dir <dir> [--host <agent>] [--min-success <N>] [--allow-unsafe-readonly] [--timeout-sec 1200] [--no-tg-alert] [--tg-bot <name>] [--cwd <dir>]
+  review   --review-dir <dir> --round <N> --prompt-file <path> (--host <agent> | --reviewers <csv>) [--allow-self] [--allow-unsafe-readonly] [--timeout-sec 2400] [--no-tg-alert] [--tg-bot <name>] [--cwd <dir>]
+  verify   --review-dir <dir> --round <N> --prompts-dir <dir> [--host <agent>] [--min-success <N>] [--allow-unsafe-readonly] [--timeout-sec 2400] [--no-tg-alert] [--tg-bot <name>] [--cwd <dir>]
   timing   --review-dir <dir>
 
 Exit codes:

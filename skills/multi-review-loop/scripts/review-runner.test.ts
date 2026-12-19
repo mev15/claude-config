@@ -6,6 +6,7 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  DEFAULT_TIMEOUT_SEC,
   buildGitDiffArgs,
   buildInvocation,
   buildReviewerEnv,
@@ -878,6 +879,7 @@ test('captureGitSnapshot & diffGitSnapshots detect edits to clean, untracked, an
 });
 
 test('parseCliArgs parses flags with spaces, equals, and booleans', () => {
+  assert.equal(DEFAULT_TIMEOUT_SEC, 2400);
   const parsed = parseCliArgs(['review', '--host=claude', '--round', '2', '--allow-self']);
   assert.equal(parsed.command, 'review');
   assert.equal(parsed.flags.host, 'claude');
