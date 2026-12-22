@@ -1738,7 +1738,7 @@ test('resolveTgAlertConfig and buildTgAlertMessage cover flags, env toggles, par
     null,
   );
 
-  // Partial 2/3 with 429 -> alert with details
+  // Partial 2/3 with 429 -> alert with hostname and details
   const partialMsg = buildTgAlertMessage({
     manifest: {
       ...baseManifest,
@@ -1763,13 +1763,31 @@ test('resolveTgAlertConfig and buildTgAlertMessage cover flags, env toggles, par
     manifestWriteError: null,
     repoLabel: 'octocat/demo',
     branchLabel: 'feat/test',
+    hostname: 'worker-01',
   })!;
   assert.match(partialMsg, /🚨 \[multi-review-loop 异常报警\]/);
+  assert.match(partialMsg, /^主机: worker-01$/m);
   assert.match(partialMsg, /仓库: octocat\/demo \(分支: feat\/test\)/);
   assert.match(partialMsg, /部分降级\(2\/3 成功, 继续执行\)/);
   assert.match(partialMsg, /opencode \[429 \(rate_limited\)\] \(1m33s, exit=1\): HTTP 429 rate limit exceeded/);
 
-  // Workspace mutated -> exit=3 alert with mutated files
+  // Blank/whitespace hostname falls back to 'unknown', while omitted hostname defaults to os.hostname()
+  const fallbackHostMsg = buildTgAlertMessage({
+    manifest: {
+      ...baseManifest,
+      requestedReviewers: [...baseManifest.requestedReviewers],
+      workspaceMutated: true,
+      mutatedFiles: ['src/index.ts'],
+    },
+    manifestPath: '/tmp/m/round-1/blind-manifest.json',
+    manifestWriteError: null,
+    repoLabel: 'octocat/demo',
+    branchLabel: 'feat/test',
+    hostname: '  \n\t  ',
+  })!;
+  assert.match(fallbackHostMsg, /^主机: unknown$/m);
+
+  // Workspace mutated -> exit=3 alert with default os.hostname() and mutated files
   const mutMsg = buildTgAlertMessage({
     manifest: {
       ...baseManifest,
@@ -1782,6 +1800,8 @@ test('resolveTgAlertConfig and buildTgAlertMessage cover flags, env toggles, par
     repoLabel: 'octocat/demo',
     branchLabel: 'feat/test',
   })!;
+  const expectedDefaultHost = (os.hostname().replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim() || 'unknown');
+  assert.equal(mutMsg.split('\n')[1], `主机: ${expectedDefaultHost}`);
   assert.match(mutMsg, /工作区被改动\(已中止, exit=3\)/);
   assert.match(mutMsg, /工作区改动: src\/index\.ts/);
 });
@@ -1903,6 +1923,7 @@ fs.appendFileSync(${JSON.stringify(alertLog)}, JSON.stringify(process.argv.slice
   assert.equal(logged.length, 1);
   assert.equal(logged[0].length, 1); // default bot: no `-b` flag
   assert.match(logged[0][0], /🚨 \[multi-review-loop 异常报警\]/);
+  assert.match(logged[0][0], /^主机: .+/m);
   assert.match(logged[0][0], /仓库: octocat\/demo-repo \(分支: main\)/);
   assert.match(logged[0][0], /Round 2 盲审/);
   assert.match(logged[0][0], /codex \[429 \(rate_limited\)\]/);

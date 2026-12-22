@@ -2891,13 +2891,16 @@ export function buildTgAlertMessage(params: {
   manifestWriteError: string | null;
   repoLabel: string;
   branchLabel: string;
+  hostname?: string | null;
 }): string | null {
-  const { manifest, manifestPath, manifestWriteError, repoLabel, branchLabel } = params;
+  const { manifest, manifestPath, manifestWriteError, repoLabel, branchLabel, hostname } = params;
   const failedResults = manifest.results.filter((r) => r.status !== 'ok');
   if (failedResults.length === 0 && !manifest.workspaceMutated && !manifestWriteError) {
     return null;
   }
 
+  const rawHostname = hostname !== undefined && hostname !== null ? hostname : os.hostname();
+  const hostLabel = redactSecrets(rawHostname).replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim() || 'unknown';
   const phaseLabel = manifest.phase === 'review' ? '盲审' : '质询';
   const totalCount = manifest.requestedReviewers.length;
   let outcome: string;
@@ -2913,6 +2916,7 @@ export function buildTgAlertMessage(params: {
 
   const lines: string[] = [
     '🚨 [multi-review-loop 异常报警]',
+    `主机: ${hostLabel}`,
     `仓库: ${repoLabel} (分支: ${branchLabel})`,
     `阶段: Round ${manifest.round} ${phaseLabel} | 主控: ${manifest.host ?? 'none'} | 结果: ${outcome}`,
   ];
