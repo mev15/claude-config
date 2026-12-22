@@ -2,7 +2,7 @@
 name: multi-review-loop
 description: "Use when code and/or tests are ready for independent multi-agent blind review. Automatically picks the other 3 external agents (from Claude/Codex/AGY/OpenCode) to blind-review in parallel, de-biased cross-checks missed Critical/Important findings, fixes in a loop, and posts one consolidated round-by-round PR comment. Triggers on 'multi review', '多模型 review', '多 agent review', '会审', '/multi-review-loop'."
 metadata:
-  version: "1.2.3"
+  version: "1.2.4"
 ---
 
 # Multi-Review Loop
