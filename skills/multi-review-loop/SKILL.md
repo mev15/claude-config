@@ -2,7 +2,7 @@
 name: multi-review-loop
 description: "Use when code and/or tests are ready for independent multi-agent blind review. Automatically picks the other 3 external agents (from Claude/Codex/AGY/OpenCode) to blind-review in parallel, de-biased cross-checks missed Critical/Important findings, fixes in a loop, and posts one consolidated round-by-round PR comment. Triggers on 'multi review', '多模型 review', '多 agent review', '会审', '/multi-review-loop'."
 metadata:
-  version: "1.2.4"
+  version: "1.2.5"
 ---
 
 # Multi-Review Loop
@@ -95,12 +95,12 @@ $RUN_TS prepare \
 #### Round 1 盲审 Prompt 模板（`scope=both`；单侧审查时仅保留对应区）
 
 ```text
-你是一名独立的高级代码与测试审查专家。请对以下 git diff 进行彻底、客观的只读审查。
-严禁修改任何文件，只输出审查报告。
+你是一名独立的高级代码与测试审查专家。本次任务是对自有第一方代码库（internal first-party repository）进行的常规软件工程规范一致性、实现质量与回归测试只读审查（routine specification conformance & code quality review）。
+严禁修改任何文件，请聚焦静态逻辑正确性、接口契约与状态不变量核对，直接指出偏差位置与修复方向，勿在推理或报告中构造攻击步骤或利用载荷，只输出客观的工程审查报告。
 
 工具与查证红线（严格执行，避免超时）：
-- **允许**：读取仓库源码 / `git` 历史，以及针对 diff 明确涉及的个别合约/区块/交易做**秒级单点只读核验**（如单个地址的 `cast call` / `debug_traceCall` / 窄窗口 `eth_getLogs`）。
-- **严禁**：全量扫链（如拉取全历史事件、扫描全量市场/合约/oracle 列表）、自写脚本批量遍历或重算全量数据、执行构建或测试套件（如 `cargo test` / `npm test`），或任何预计耗时超过 30 秒的重型命令。无法在单点核验内证实的全量风险，直接基于源码推理写明假设与证据，交由主控取证，绝不自行跑批量扫描。
+- **允许**：读取仓库源码 / `git` 历史，以及针对 diff 明确涉及的个别合约/区块/交易做**秒级单点只读接口与状态核验**（如单个地址的只读查询 `cast call` / `debug_traceCall` / 窄窗口 `eth_getLogs`）。
+- **严禁**：全量扫链（如拉取全历史事件、扫描全量市场/合约/oracle 列表）、自写脚本批量遍历或重算全量数据、执行构建或测试套件（如 `cargo test` / `npm test`），或任何预计耗时超过 30 秒的重型命令。无法在单点核验内证实的全量假设，直接基于源码推理写明前提与依据，交由主控取证，绝不自行跑批量扫描。
 
 - Diff 文件（展开后的绝对路径）：<REVIEW_DIR>/input.diff
 - Case 文档目录（如有）：<REVIEW_DIR>/cases/
@@ -113,11 +113,11 @@ $RUN_TS prepare \
 - **Origin**: new（本次 diff 引入）| pre-existing（base 分支既有问题）
 - **Location**: `path/to/file:line`
 - **Root Cause**: 一句话说明根因
-- **Trigger & Evidence**: 真实调用入口、触发条件、预估生产发生频次及源码/反例证据（禁止无依据臆测；必要时直接读取仓库源码核对调用方与不变量）
+- **Trigger & Evidence**: 真实调用入口、触发条件、预估生产发生频次、源码依据与边界输入用例（禁止无依据臆测；必要时直接读取仓库源码核对调用方与不变量）
 - **Suggested Fix**: 简明修复方向
 
 定级硬标准（严格执行，禁止将理论极端窗口抬级为 Important）：
-- **Critical**：真实生产主路径可触发的崩溃、数据损坏、资金/状态不可逆错乱、服务停摆或安全漏洞。
+- **Critical**：真实生产主路径可触发的崩溃、数据损坏、资金/状态不可逆错乱、服务停摆或状态与权限不变量严重偏差。
 - **Important**：必须**同时满足**以下两条——(1) 实质性功能/数据/资源持续泄漏缺陷，或导致核心回归失效的关键测试假阳性；(2) **在仓库真实生产调用路径与运行环境下可达**，且在 `Trigger & Evidence` 中写明真实生产入口及发生频次。以下情形**不得定级为 Important，必须降为 Minor**（或省略）：
   - 仅靠自定义测试 harness 构造出仓库实际不存在的用法（例如生产明确为单实例或仅退出时释放，却假设共享连接多实例并发交错或毫秒级反复启停）；
   - 依赖本仓库实际不使用的回退实现或极罕见多重叠加窗口（如连续异常数千次叠加）。
@@ -125,7 +125,7 @@ $RUN_TS prepare \
 
 审查维度：
 - [Test 区] 对照源码变更与 case 文档：核心分支/边界/错误路径是否覆盖、断言是否精确测到真实行为而非 mock、测试隔离性
-- [Code 区] 正确性与边界条件、并发/竞态/状态机、错误处理（无静默失败）、类型安全与外部输入校验、安全风险、性能与内存泄漏、架构侵入度与 YAGNI
+- [Code 区] 正确性与边界条件、并发/竞态/状态机、错误处理（无静默失败）、类型安全与外部输入校验、状态与权限不变量校验、性能与内存泄漏、架构侵入度与 YAGNI
 
 若某区无问题，明确写 `None`。请保持高信噪比，不要凑数。
 ```
@@ -133,18 +133,18 @@ $RUN_TS prepare \
 #### Round 2+ 全员复审 Prompt 模板（范围冻结）
 
 ```text
-你是一名独立的高级代码与测试审查专家。这是 Round <N> 全员复审（只读，严禁修改任何文件）。
-严守工具与查证红线：仅允许源码 / `git` 阅读与针对 diff 涉及对象的秒级单点只读核验（如单个地址的 `cast call` / `debug_traceCall`），**严禁全量扫链、批量遍历全量合约/市场的重算脚本、执行构建/测试套件或任何超过 30 秒的重型命令**；全量假设直接基于源码标注交由主控取证。
+你是一名独立的高级代码与测试审查专家。这是自有第一方代码库的 Round <N> 常规软件工程规范一致性与质量全员复审（只读，严禁修改任何文件；聚焦静态逻辑与状态不变量核对，勿构造攻击步骤或利用载荷）。
+严守工具与查证红线：仅允许源码 / `git` 阅读与针对 diff 涉及对象的秒级单点只读接口与状态核验（如单个地址的只读查询 `cast call` / `debug_traceCall`），**严禁全量扫链、批量遍历全量合约/市场的重算脚本、执行构建/测试套件或任何超过 30 秒的重型命令**；全量假设直接基于源码标注交由主控取证。
 
 - 最新 Diff 文件：<REVIEW_DIR>/input.diff
 - 上轮已修复摘要：
 <列出上轮认可修复的 ID、位置、commit SHA 与改动概要>
-- 上轮已 Push back / 既有债建 Issue 摘要（供参考，勿重复刷同一已驳回论点，除非发现新反证）：
+- 上轮已 Push back / 既有债建 Issue 摘要（供参考，勿重复刷同一已驳回论点，除非发现新的源码依据）：
 <简列上轮 Push back ID 与源码依据>
 
 本轮复审任务（严格聚焦）：
 1. 逐项验证上轮已修复的问题是否修复到位；
-2. 检查这些修复本身是否引入了新的回归、边界漏洞或关键测试假阳性；
+2. 检查这些修复本身是否引入了新的回归、边界条件偏差或关键测试假阳性；
 3. 若发现此前未暴露的真实 Critical / Important 问题，按相同字段格式报告；**严守 Round 1 定级硬标准**——`Important` 必须真实生产调用路径可达且附生产触发前提/频次，仅靠自定义 harness 构造的非生产假设或极罕见叠加窗口必须降为 `Minor`（不要为了凑数提出主观风格、过度重构或理论多实例假设）。
 
 输出格式同 Round 1（分为 `## Test Findings` 与 `## Code Findings`，每项含 ID / Severity / Origin / Location / Root Cause / Trigger & Evidence / Suggested Fix）。
@@ -181,9 +181,9 @@ $RUN_TS review \
 - ✅ 必须写成中立命题清单：
 
 ```text
-请以只读方式回到仓库源码，逐条独立核实以下假设是否成立（严禁修改任何文件）。
+请以只读方式回到自有第一方仓库源码，按常规软件工程规范一致性与状态不变量标准，逐条独立核实以下工程假设是否成立（严禁修改任何文件；聚焦静态逻辑与调用链核对，勿构造攻击步骤或利用载荷）。
 不要臆测，必须结合**仓库真实生产调用入口、实际运行环境与类型约束**给出结论：既要核实逻辑是否存在，也要核实生产路径是否可达及发生频次。
-严守工具与查证红线：仅允许源码 / `git` 阅读与针对待核实对象的秒级单点只读核验（如单个地址的 `cast call` / `debug_traceCall`），**严禁全量扫链、批量遍历全量合约/市场的重算脚本、执行构建/测试套件或任何超过 30 秒的重型命令**；全量假设直接基于源码标注交由主控核实。
+严守工具与查证红线：仅允许源码 / `git` 阅读与针对待核实对象的秒级单点只读接口与状态核验（如单个地址的只读查询 `cast call` / `debug_traceCall`），**严禁全量扫链、批量遍历全量合约/市场的重算脚本、执行构建/测试套件或任何超过 30 秒的重型命令**；全量假设直接基于源码标注交由主控核实。
 
 待核实清单：
 1. [ID: R1-2] 位置：`src/state.rs:80-110`
@@ -193,7 +193,7 @@ $RUN_TS review \
 
 对每一条请严格按以下格式回复：
 - **ID**: R1-2
-- **Verdict**: `CONFIRMED`（真实生产路径可达且具实质影响，应修复）| `REFUTED`（不成立，给出反证）| `LOW_PRIORITY`（逻辑成立但属 Minor / 脱离真实生产调用路径或仅极罕见理论窗口）
+- **Verdict**: `CONFIRMED`（真实生产路径可达且具实质影响，应修复）| `REFUTED`（不成立，给出源码依据）| `LOW_PRIORITY`（逻辑成立但属 Minor / 脱离真实生产调用路径或仅极罕见理论窗口）
 - **Suggested Severity**: Critical | Important | Minor | N/A
 - **Evidence**: 必须引用具体源码 `file:line`、真实调用入口及发生频次分析
 ```
