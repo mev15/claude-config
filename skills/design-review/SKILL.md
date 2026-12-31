@@ -2,7 +2,7 @@
 name: design-review
 description: "Use before writing code when an architecture, feature, refactor, or bug-fix design proposal needs an independent single-round external review by Claude or Codex. Automatically picks a non-self reviewer (Claude -> Codex, Codex -> Claude, AGY/OpenCode -> Claude by default), checks proposal assumptions against repository code in read-only mode, and lets the host agent revise the design once without multi-round loops. Triggers on 'design review', '方案评审', '设计评审', '审一下方案', '让 claude 审方案', '让 codex 审方案', '/design-review'."
 metadata:
-  version: "1.1.0"
+  version: "1.2.0"
 ---
 
 # Design Review
@@ -30,9 +30,9 @@ metadata:
 ## The Process
 
 ```text
-建独占目录 & 写 proposal.md（含目标 / 约束 / Non-Goals / 方案）
+建独占目录 & 写 proposal.md（含目标 / 约束 / 人类已确认 Non-Goals / 拟议简化假设 / 方案）
   ↓
-单次只读调用外部 Agent（claude 或 codex，1 轮）
+单次只读调用外部 Agent（claude 或 codex，1 轮；遇可重试异常自动原地重试 1 次）
   ↓
 主控读 review.md → 回源码逐条核验 → 修订方案 / 过滤误报 / 提炼待拍板 Trade-off
   ↓
@@ -51,7 +51,7 @@ chmod 0700 "$REVIEW_DIR" && echo "$REVIEW_DIR"
 
 记住展开后的 `$REVIEW_DIR` 绝对路径（写进 prompt 给外部 reviewer 的路径必须全部展开）。
 
-将待评审方案写入 `$REVIEW_DIR/proposal.md`（若方案参考了外部文档、日志片段或现成草稿，可一并复制到 `$REVIEW_DIR/context/`）。`$REVIEW_DIR/proposal.md` 应简洁包含以下 4 块（缺 **Non-Goals** 时由主控先补齐，避免外部模型针对故意不做的事刷屏）：
+将待评审方案写入 `$REVIEW_DIR/proposal.md`（若方案参考了外部文档、日志片段或现成草稿，可一并复制到 `$REVIEW_DIR/context/`）。`$REVIEW_DIR/proposal.md` 应简洁包含以下结构——**严格区分「人类已确认的 Non-Goals」与「提案者拟议的简化假设与范围边界」**，绝不把未经人类明确拍板的单方面范围裁切写入 `## 3`：
 
 ```markdown
 # <方案标题>
@@ -62,8 +62,11 @@ chmod 0700 "$REVIEW_DIR" && echo "$REVIEW_DIR"
 ## 2. 硬约束与项目红线
 - 必须遵守的架构不变量、兼容性/性能/安全底线、依赖约束
 
-## 3. Non-Goals（明确不做）
-- 本次明确排除的范围与暂不处理项
+## 3. 人类已确认的 Non-Goals（须附用户原话/Issue 链接；无则填 None）
+- 仅限写入附有明确人类确认依据（用户原话、Issue/评论链接、显式审批记录或仓库既有架构文档）的排除项；无人类确认时填 `None`
+
+## 3b. 提案者拟议的简化假设与范围边界（待审稿人重点挑战）
+- 凡提案者自行引入的简化假设、静态列表/白名单、阈值/步频、过滤或跳过分支及拟议排除范围，均列于此处接受审稿人核验与挑战
 
 ## 4. 拟定方案（及备选）
 - 核心数据流 / 状态机 / 接口与数据结构变更
@@ -89,7 +92,8 @@ chmod 0700 "$REVIEW_DIR" && echo "$REVIEW_DIR"
 - **严禁**：全量扫链、批量遍历全量数据的重算脚本、执行构建或测试套件（如 `cargo test` / `npm test`），或任何预计耗时超过 30 秒的重型命令。
 
 评审纪律（保持高信噪比）：
-- 尊重方案中的 `Non-Goals` 与硬约束，不要针对明确排除的范围挑刺。
+- 仅尊重 `## 3` 中**附有人类明确确认依据**的 `Non-Goals` 与 `## 2` 中的硬约束，不要针对人类已确认排除的范围重复挑刺。
+- **主动挑战 `## 3b`**：对 `## 3b` 中提案者拟议的简化假设、静态列表、阈值、跳过分支与范围边界，必须回到仓库源码与业务语义主动核查是否存在以偏概全、误杀有效场景、遗漏主路径或违反项目红线；若发现未经人类授权的实质性范围收窄或潜在缺陷，直接写入 `Hard Flaws` 或 `Trade-offs` 交人类拍板。
 - 严守 YAGNI：同等正确性下优先简单方案；禁止以“未来可能扩展”为由建议增加抽象层、通用框架或重型状态机。
 - 严重度标尺：`Blocker` / `Major` 必须基于当前仓库真实生产路径与具体源码证据，不得把脱离生产调用入口的假想极端窗口标为硬伤。
 
@@ -142,8 +146,11 @@ OPENVIKING_AUTO_CAPTURE=0 codex exec \
 > 注：保留默认本地会话落盘（不加 `--ephemeral` / `--no-session-persistence`），以便本地 Token 用量统计工具完整采集外部方案评审消耗；前置 `OPENVIKING_AUTO_CAPTURE=0` 避免外部只读审稿子会话触发宿主记忆插件自动入库。
 
 执行完成后检查：
-1. 命令退出码为 `0` 且 `$REVIEW_DIR/review.md` 非空；若遇 429、认证失败或超时，**直接停止并向用户报错**（不要静默改用内部代理或自审）。
-2. 若在 git 仓库内，再跑一次 `git status --short` 与基线对比，确认工作区零改动；若有意外改动立即停止并汇报用户。
+1. 若在 git 仓库内，先跑一次 `git status --short` 与基线对比，确认工作区零改动；若有意外改动**立即停止并汇报用户**（严禁重试）。
+2. 检查命令退出码为 `0` 且 `$REVIEW_DIR/review.md` 非空；
+   - 若外部 CLI 返回非 0 退出码、遇 429 限流、超时或 `$REVIEW_DIR/review.md` 为空（且工作区确认零改动、非命令不存在/本地凭证缺失等确定性不可恢复错误）：将首次失败产物备份为 `$REVIEW_DIR/review.attempt1.md`（及对应 stderr 日志 `$REVIEW_DIR/review.attempt1.stderr`），随后**强制原地自动重试同一外部 CLI 1 次**；
+   - 若重试后仍失败，**直接停止并向用户报错**（附两轮错误详情），**绝不切换替补模型、自审或用内部 subagent 顶替**。
+3. 重试完成后（若触发了重试），再次核对 `git status --short` 确认工作区零改动。
 
 ### Step 3: Host Verification, Revision & Delivery
 
@@ -151,7 +158,7 @@ OPENVIKING_AUTO_CAPTURE=0 codex exec \
 
 1. **Hard Flaws（`H*`）**：
    - 源码核实成立（真实生产路径可达、前提冲突或真实边界漏洞）→ **采纳并直接修订方案**；
-   - 源码反证不成立、脱离生产调用路径或撞上 `Non-Goals` → **跳过并记明 `file:line` 依据**。
+   - 源码反证不成立、脱离生产调用路径或撞上 `## 3` 中**人类已确认的 `Non-Goals`** → **跳过并记明 `file:line` 或人类确认依据**（严禁以 `## 3b` 中提案者自拟的简化假设/范围边界跳过外审有效发现）。
 2. **Simplifications（`S*`）**：
    - 核实不损正确性且确实更简洁 → **采纳并简化方案**；
    - 遗漏关键约束导致简化不成立 → **跳过并说明原因**。
@@ -194,7 +201,7 @@ OPENVIKING_AUTO_CAPTURE=0 codex exec \
 
 | 问题 | 处理 |
 |---|---|
-| 外部 CLI 报 429 / 认证失败 / 命令不存在 | 停止并向用户汇报具体错误；询问是否切换另一外部 CLI（`claude` ↔ `codex`）或稍后重试，不静默自审 |
-| 调用超过 600 秒超时 | 精简 `$REVIEW_DIR/proposal.md` 或拆分过大方案后重试，并检查是否触发了重型外部命令 |
-| `review.md` 为空或格式未按三区分段 | 直接读取原始输出人工整理处置表，必要时汇报原始报错；不凭空编造评审结论 |
+| 外部 CLI 报非 0 退出 / 429 / 超时 / `review.md` 为空 | 确认 `git status --short` 零改动并备份 `review.attempt1.md` / stderr 后，原地自动重试同一外部 CLI 1 次；重试仍失败（或属命令不存在/认证失败）则停止并向用户汇报两轮具体错误，绝不静默切替补模型、自审或用内部 subagent 顶替 |
+| 调用连续超过 600 秒超时 | 精简 `$REVIEW_DIR/proposal.md` 或拆分过大方案，并检查是否触发了重型外部命令 |
+| `review.md` 格式未按三区分段 | 直接读取原始输出人工整理处置表，必要时汇报原始报错；不凭空编造评审结论 |
 | 仓库内有意外文件改动 | 立即停止，运行 `git status` / `git diff` 汇报用户，不继续修订方案 |

@@ -6,19 +6,25 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  DEFAULT_MAX_RETRIES,
+  DEFAULT_RETRY_DELAY_MS,
   DEFAULT_TIMEOUT_SEC,
+  RATE_LIMIT_MIN_RETRY_DELAY_MS,
   buildGitDiffArgs,
   buildInvocation,
   buildReviewerEnv,
   buildTgAlertMessage,
   captureGitSnapshot,
   classifyError,
+  computeRetryDelayMs,
   detectAgentConfig,
   diffGitSnapshots,
   extractOpencodeModelFromExport,
   formatDuration,
   formatInlineCode,
+  formatRetriedFailureError,
   isBwrapUsable,
+  isRetryableReviewerFailure,
   isTerminalOpencodeFinishReason,
   parseAgyModelAndEffort,
   parseAgyOutput,
@@ -1072,7 +1078,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-fak
 
   // 3. 2/3 partial ok (codex 429, agy + opencode ok -> exit 0, partial: true)
   const r2 = runRunnerCli(
-    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '2', '--prompt-file', promptPath, '--cwd', repo, ...sandboxFallbackArgs],
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '2', '--prompt-file', promptPath, '--retry-delay-ms', '0', '--cwd', repo, ...sandboxFallbackArgs],
     { cwd: repo, env: { ...baseEnv, FAKE_FAIL_CODEX: '429' } },
   );
   assert.equal(r2.exitCode, 0, r2.stderr);
@@ -1084,7 +1090,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-fak
 
   // 4. 1/3 insufficient -> exit 2
   const r3 = runRunnerCli(
-    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '3', '--prompt-file', promptPath, '--cwd', repo, ...sandboxFallbackArgs],
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '3', '--prompt-file', promptPath, '--retry-delay-ms', '0', '--cwd', repo, ...sandboxFallbackArgs],
     { cwd: repo, env: { ...baseEnv, FAKE_FAIL_CODEX: '429', FAKE_FAIL_AGY: 'error' } },
   );
   assert.equal(r3.exitCode, 2);
@@ -1092,7 +1098,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-fak
 
   // 5. 0/3 all failed -> exit 2
   const rAllFail = runRunnerCli(
-    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '4', '--prompt-file', promptPath, '--cwd', repo, ...sandboxFallbackArgs],
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '4', '--prompt-file', promptPath, '--retry-delay-ms', '0', '--cwd', repo, ...sandboxFallbackArgs],
     { cwd: repo, env: { ...baseEnv, FAKE_FAIL_CODEX: '429', FAKE_FAIL_AGY: 'error', FAKE_FAIL_OPENCODE: '429' } },
   );
   assert.equal(rAllFail.exitCode, 2);
@@ -1112,6 +1118,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-fak
       promptPath,
       '--timeout-sec',
       '1',
+      '--retry-delay-ms',
+      '0',
       '--cwd',
       repo,
       ...sandboxFallbackArgs,
@@ -1139,7 +1147,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-fak
   assert.equal(fs.readFileSync(path.join(reviewDir, 'round-6', 'blind-claude.md'), 'utf8'), 'Claude finding ok');
 
   const rSingleFail = runRunnerCli(
-    ['review', '--reviewers', 'codex', '--review-dir', reviewDir, '--round', '7', '--prompt-file', promptPath, '--cwd', repo],
+    ['review', '--reviewers', 'codex', '--review-dir', reviewDir, '--round', '7', '--prompt-file', promptPath, '--retry-delay-ms', '0', '--cwd', repo],
     { cwd: repo, env: { ...baseEnv, FAKE_FAIL_CODEX: '429' } },
   );
   assert.equal(rSingleFail.exitCode, 2);
@@ -1914,7 +1922,7 @@ fs.appendFileSync(${JSON.stringify(alertLog)}, JSON.stringify(process.argv.slice
 
   // 2. Partial 2/3 (codex 429) -> exit 0, default bot alert sent with 429 + repo slug + error detail
   const r429 = runRunnerCli(
-    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '2', '--prompt-file', promptPath, '--cwd', repo, ...sandboxFallbackArgs],
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '2', '--prompt-file', promptPath, '--retry-delay-ms', '0', '--cwd', repo, ...sandboxFallbackArgs],
     { cwd: repo, env: { ...envWithTg, FAKE_FAIL_CODEX: '429' } },
   );
   assert.equal(r429.exitCode, 0, r429.stderr);
@@ -1943,6 +1951,8 @@ fs.appendFileSync(${JSON.stringify(alertLog)}, JSON.stringify(process.argv.slice
       promptPath,
       '--timeout-sec',
       '1',
+      '--retry-delay-ms',
+      '0',
       '--tg-bot',
       'monitor',
       '--cwd',
@@ -1971,6 +1981,8 @@ fs.appendFileSync(${JSON.stringify(alertLog)}, JSON.stringify(process.argv.slice
       '4',
       '--prompt-file',
       promptPath,
+      '--retry-delay-ms',
+      '0',
       '--no-tg-alert',
       '--cwd',
       repo,
@@ -1984,7 +1996,7 @@ fs.appendFileSync(${JSON.stringify(alertLog)}, JSON.stringify(process.argv.slice
 
   // 5. Failing tg-send binary must NOT change runner exit code or corrupt JSON stdout
   const rTgFail = runRunnerCli(
-    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '5', '--prompt-file', promptPath, '--cwd', repo, ...sandboxFallbackArgs],
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '5', '--prompt-file', promptPath, '--retry-delay-ms', '0', '--cwd', repo, ...sandboxFallbackArgs],
     { cwd: repo, env: { ...envWithTg, FAKE_FAIL_OPENCODE: 'websearch', FAKE_TG_FAIL: '1' } },
   );
   assert.equal(rTgFail.exitCode, 0);
@@ -1996,7 +2008,7 @@ fs.appendFileSync(${JSON.stringify(alertLog)}, JSON.stringify(process.argv.slice
   fs.mkdirSync(vPrompts, { recursive: true });
   fs.writeFileSync(path.join(vPrompts, 'opencode.txt'), 'Verify item');
   const vFail = runRunnerCli(
-    ['verify', '--host', 'claude', '--review-dir', reviewDir, '--round', '2', '--prompts-dir', vPrompts, '--cwd', repo, ...sandboxFallbackArgs],
+    ['verify', '--host', 'claude', '--review-dir', reviewDir, '--round', '2', '--prompts-dir', vPrompts, '--retry-delay-ms', '0', '--cwd', repo, ...sandboxFallbackArgs],
     { cwd: repo, env: { ...envWithTg, FAKE_FAIL_OPENCODE: 'websearch' } },
   );
   assert.equal(vFail.exitCode, 2);
@@ -2012,4 +2024,484 @@ fs.appendFileSync(${JSON.stringify(alertLog)}, JSON.stringify(process.argv.slice
   assert.match(round2.errorsMarkdown, /upstream quota exceeded/);
   assert.match(round2.errorsMarkdown, /质询 · `opencode`/);
   assert.match(round2.errorsMarkdown, /Cancelled a request for input this run cannot answer: Web Search/);
+});
+
+test('retry policy helpers, timing retry annotations, and retry manifest validation behave as specified', (t) => {
+  assert.equal(DEFAULT_MAX_RETRIES, 1);
+  assert.equal(DEFAULT_RETRY_DELAY_MS, 3000);
+  assert.equal(RATE_LIMIT_MIN_RETRY_DELAY_MS, 5000);
+
+  // Backoff rules: rate_limited uses Math.max(retryDelayMs, 5000) when >0, obeys 0 when 0
+  assert.equal(computeRetryDelayMs('error', 3000), 3000);
+  assert.equal(computeRetryDelayMs('timeout', 3000), 3000);
+  assert.equal(computeRetryDelayMs('rate_limited', 3000), 5000);
+  assert.equal(computeRetryDelayMs('rate_limited', 7500), 7500);
+  assert.equal(computeRetryDelayMs('rate_limited', 0), 0);
+  assert.equal(computeRetryDelayMs('error', 0), 0);
+  assert.equal(computeRetryDelayMs('timeout', -10), 0);
+
+  // Retryable vs non-retryable classification
+  assert.equal(isRetryableReviewerFailure({ status: 'ok', sandboxMode: 'codex-ro-sandbox', ioError: false, spawnErrorCode: null }), false);
+  assert.equal(isRetryableReviewerFailure({ status: 'error', sandboxMode: 'codex-ro-sandbox', ioError: false, spawnErrorCode: null }), true);
+  assert.equal(isRetryableReviewerFailure({ status: 'rate_limited', sandboxMode: 'os-bwrap-ro', ioError: false, spawnErrorCode: null }), true);
+  assert.equal(isRetryableReviewerFailure({ status: 'timeout', sandboxMode: 'cli-only', ioError: false, spawnErrorCode: null }), true);
+  assert.equal(isRetryableReviewerFailure({ status: 'error', sandboxMode: 'unavailable', ioError: false, spawnErrorCode: null }), false);
+  assert.equal(isRetryableReviewerFailure({ status: 'error', sandboxMode: 'os-bwrap-ro', ioError: true, spawnErrorCode: null }), false);
+  assert.equal(isRetryableReviewerFailure({ status: 'error', sandboxMode: 'codex-ro-sandbox', ioError: false, spawnErrorCode: 'ENOENT' }), false);
+  assert.equal(isRetryableReviewerFailure({ status: 'error', sandboxMode: 'codex-ro-sandbox', ioError: false, spawnErrorCode: 'E2BIG' }), false);
+  assert.equal(
+    isRetryableReviewerFailure({ status: 'error', sandboxMode: 'os-bwrap-ro', ioError: false, spawnErrorCode: null, bwrapExecEnoent: true }),
+    false,
+  );
+
+  // Combined error formatting summarizes both attempts clearly
+  const combined = formatRetriedFailureError({
+    attempts: 2,
+    firstAttempt: {
+      status: 'rate_limited',
+      durationMs: 1200,
+      exitCode: 1,
+      sessionId: 's1',
+      error: 'HTTP 429 quota exceeded',
+    },
+    finalStatus: 'error',
+    finalExitCode: 1,
+    finalError: 'Content flagged for possible cybersecurity risk',
+  });
+  assert.match(combined, /^重试1次仍失败 \| attempt1\(rate_limited,exit=1\): HTTP 429 quota exceeded \| attempt2\(error,exit=1\): Content flagged for possible cybersecurity risk$/);
+
+  // summarizeReviewTiming annotates (retry 1) on self-healed ok without emitting errors, and rejects invalid retry fields
+  const dir = makeTempDir(t, 'mrl-timing-retry-');
+  const r1 = path.join(dir, 'round-1');
+  fs.mkdirSync(r1, { recursive: true });
+  fs.writeFileSync(
+    path.join(r1, 'blind-manifest.json'),
+    JSON.stringify({
+      phase: 'review',
+      round: 1,
+      durationMs: 130_000,
+      results: [
+        { agent: 'codex', status: 'ok', durationMs: 130_000, attempts: 2, retried: true },
+        { agent: 'agy', status: 'ok', durationMs: 45_000, attempts: 1, retried: false },
+      ],
+    }),
+  );
+  const summary = summarizeReviewTiming(dir);
+  assert.equal(summary.rounds[0].markdownLine, '- **本轮用时**：盲审 `2m10s`（`codex` `2m10s (retry 1)` · `agy` `45s`）');
+  assert.deepEqual(summary.rounds[0].errors, []);
+  assert.equal(summary.rounds[0].errorsMarkdown, null);
+  assert.equal(summary.rounds[0].blind?.results[0].attempts, 2);
+  assert.equal(summary.rounds[0].blind?.results[0].retried, true);
+
+  const badAttemptsDir = makeTempDir(t, 'mrl-timing-badattempts-');
+  fs.mkdirSync(path.join(badAttemptsDir, 'round-1'));
+  fs.writeFileSync(
+    path.join(badAttemptsDir, 'round-1', 'blind-manifest.json'),
+    JSON.stringify({
+      phase: 'review',
+      round: 1,
+      durationMs: 1000,
+      results: [{ agent: 'codex', status: 'ok', durationMs: 1000, attempts: 0 }],
+    }),
+  );
+  assert.throws(() => summarizeReviewTiming(badAttemptsDir), /invalid attempts/);
+
+  const badRetriedDir = makeTempDir(t, 'mrl-timing-badretried-');
+  fs.mkdirSync(path.join(badRetriedDir, 'round-1'));
+  fs.writeFileSync(
+    path.join(badRetriedDir, 'round-1', 'blind-manifest.json'),
+    JSON.stringify({
+      phase: 'review',
+      round: 1,
+      durationMs: 1000,
+      results: [{ agent: 'codex', status: 'ok', durationMs: 1000, retried: 'yes' }],
+    }),
+  );
+  assert.throws(() => summarizeReviewTiming(badRetriedDir), /invalid retried/);
+});
+
+test('E2E auto-retry covers self-healing, retry exhaustion, non-retryable exclusions, workspace mutation guard, and --max-retries 0', (t) => {
+  const repo = initTempGitRepo(t);
+  execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/octocat/retry-demo.git'], {
+    cwd: repo,
+    env: cleanTestEnv(),
+    stdio: 'ignore',
+  });
+
+  const fakeHome = makeTempDir(t, 'mrl-retry-home-');
+  const fakeBin = makeTempDir(t, 'mrl-retry-bin-');
+  const reviewDir = makeTempDir(t, 'mrl-retry-review-');
+  const stateDir = makeTempDir(t, 'mrl-retry-state-');
+  const alertLog = path.join(makeTempDir(t, 'mrl-retry-alerts-'), 'alerts.jsonl');
+
+  fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.claude', 'settings.json'), JSON.stringify({ model: 'claude-test-model', effortLevel: 'high' }));
+  fs.mkdirSync(path.join(fakeHome, '.codex'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.codex', 'config.toml'), 'model = "gpt-5.4"\nmodel_reasoning_effort = "xhigh"\n');
+  fs.mkdirSync(path.join(fakeHome, '.gemini', 'antigravity-cli'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.gemini', 'antigravity-cli', 'settings.json'), JSON.stringify({ model: 'Gemini 3.1 Pro (High)' }));
+  fs.mkdirSync(path.join(fakeHome, '.config', 'opencode'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.config', 'opencode', 'opencode.json'), JSON.stringify({ model: 'fakeprov/fake-oc-model', variant: 'max', websearch: false }));
+
+  // Stateful codex shim: counts calls in stateDir/codex.count
+  writeExecutable(
+    path.join(fakeBin, 'codex'),
+    `#!/usr/bin/env bash
+COUNT_FILE="${stateDir}/codex.count"
+N=0
+if [ -f "$COUNT_FILE" ]; then N=$(cat "$COUNT_FILE"); fi
+N=$((N + 1))
+printf '%s' "$N" > "$COUNT_FILE"
+OUT=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then OUT="$2"; shift 2; continue; fi
+  shift
+done
+if [ "\${FAKE_CODEX_MODE:-}" = "mutate_then_fail" ]; then
+  echo "mutated" > "${repo}/mutated-on-attempt1.txt"
+  echo "Attempt 1 failed after mutating" >&2
+  exit 1
+fi
+if [ "\${FAKE_CODEX_MODE:-}" = "fail_once_cyber" ] && [ "$N" -eq 1 ]; then
+  printf '%s' "attempt1 partial last msg" > "$OUT"
+  echo '{"type":"thread.started","thread_id":"th-a1"}'
+  echo '{"type":"turn.failed","error":{"message":"This content was flagged for possible cybersecurity risk"}}'
+  echo "cybersecurity risk stderr attempt 1" >&2
+  exit 1
+fi
+if [ "\${FAKE_CODEX_MODE:-}" = "fail_twice" ]; then
+  if [ "$N" -eq 1 ]; then
+    echo "HTTP 429 quota exceeded on attempt 1" >&2
+    exit 1
+  fi
+  echo "cybersecurity risk error on attempt 2" >&2
+  exit 1
+fi
+printf '%s' "Codex attempt $N ok" > "$OUT"
+echo '{"type":"thread.started","thread_id":"th-a2"}'
+echo '{"type":"turn.completed","usage":{"input_tokens":10}}'
+`,
+  );
+
+  // Stateful claude shim: supports fail_once_safeguard (emits non-empty result text with is_error=true on attempt 1 -> non-empty .md backup)
+  writeExecutable(
+    path.join(fakeBin, 'claude'),
+    `#!/usr/bin/env bash
+COUNT_FILE="${stateDir}/claude.count"
+N=0
+if [ -f "$COUNT_FILE" ]; then N=$(cat "$COUNT_FILE"); fi
+N=$((N + 1))
+printf '%s' "$N" > "$COUNT_FILE"
+if [ "\${FAKE_CLAUDE_MODE:-}" = "fail_once_safeguard" ] && [ "$N" -eq 1 ]; then
+  echo '{"type":"result","is_error":true,"result":"API Error: safeguards flagged this message","session_id":"cl-a1"}'
+  echo "claude attempt 1 stderr" >&2
+  exit 1
+fi
+echo '{"type":"result","is_error":false,"result":"Claude attempt '"$N"' ok","session_id":"cl-a2","modelUsage":{"claude-test-model":{"canonicalModel":"claude-test-model","costUSD":0.01}}}'
+`,
+  );
+
+  writeExecutable(
+    path.join(fakeBin, 'agy'),
+    `#!/usr/bin/env bash
+COUNT_FILE="${stateDir}/agy.count"
+N=0
+if [ -f "$COUNT_FILE" ]; then N=$(cat "$COUNT_FILE"); fi
+N=$((N + 1))
+printf '%s' "$N" > "$COUNT_FILE"
+if [ "\${FAKE_AGY_MODE:-}" = "fail_twice" ]; then
+  echo "agy backend 503 attempt $N" >&2
+  exit 1
+fi
+echo '{"status":"SUCCESS","response":"Agy attempt '"$N"' ok","conversation_id":"agy-ok"}'
+`,
+  );
+
+  writeExecutable(
+    path.join(fakeBin, 'opencode'),
+    `#!/usr/bin/env bash
+if [ "$1" = "session" ] && [ "$2" = "export" ]; then
+  echo '{"messages":[{"type":"assistant","model":{"providerID":"fakeprov","id":"fake-oc-model","variant":"max"}}]}'
+  exit 0
+fi
+echo '{"type":"step_start","sessionID":"ses_ok"}'
+echo '{"type":"text","sessionID":"ses_ok","part":{"text":"OpenCode ok"}}'
+echo '{"type":"step_finish","sessionID":"ses_ok","part":{"reason":"stop","tokens":{"output":5}}}'
+`,
+  );
+
+  const mockTgSend = path.join(fakeBin, 'tg-send');
+  writeExecutable(
+    mockTgSend,
+    `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(alertLog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+`,
+  );
+
+  const resetCounters = () => {
+    for (const f of ['codex.count', 'claude.count', 'agy.count']) {
+      fs.rmSync(path.join(stateDir, f), { force: true });
+    }
+  };
+  const readCount = (name: string): number => {
+    const p = path.join(stateDir, `${name}.count`);
+    return fs.existsSync(p) ? Number(fs.readFileSync(p, 'utf8').trim()) : 0;
+  };
+  const readAlerts = (): string[][] => {
+    if (!fs.existsSync(alertLog)) return [];
+    const raw = fs.readFileSync(alertLog, 'utf8').trim();
+    return raw ? raw.split('\n').map((l) => JSON.parse(l) as string[]) : [];
+  };
+
+  const baseEnv = cleanTestEnv({
+    HOME: fakeHome,
+    PATH: `${fakeBin}:${process.env.PATH ?? ''}`,
+    MULTI_REVIEW_TG_ALERT: '1',
+    TG_SEND_BIN: mockTgSend,
+  });
+  const sandboxFallbackArgs = isBwrapUsable() ? [] : ['--allow-unsafe-readonly'];
+
+  const prep = runRunnerCli(
+    ['prepare', '--review-dir', reviewDir, '--base', 'HEAD', '--head', 'HEAD', '--cwd', repo],
+    { cwd: repo, env: baseEnv },
+  );
+  assert.equal(prep.exitCode, 0, prep.stderr);
+  const promptPath = path.join(reviewDir, 'prompt.txt');
+  fs.writeFileSync(promptPath, 'Review prompt for retry tests');
+
+  // 1a. Self-heal on attempt 2 (codex exit=1 cybersecurity false-positive) -> partial: false, attempt1.* backed up, timing shows (retry 1), zero TG alerts
+  resetCounters();
+  const rSelfHeal = runRunnerCli(
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '1', '--prompt-file', promptPath, '--retry-delay-ms', '0', '--cwd', repo, ...sandboxFallbackArgs],
+    { cwd: repo, env: { ...baseEnv, FAKE_CODEX_MODE: 'fail_once_cyber' } },
+  );
+  assert.equal(rSelfHeal.exitCode, 0, rSelfHeal.stderr);
+  const rSelfHealJson = JSON.parse(rSelfHeal.stdout);
+  assert.equal(rSelfHealJson.succeededCount, 3);
+  assert.equal(rSelfHealJson.failedCount, 0);
+  assert.equal(rSelfHealJson.partial, false);
+  assert.equal(rSelfHealJson.sufficient, true);
+  assert.equal(readCount('codex'), 2);
+  assert.equal(readAlerts().length, 0);
+
+  const codexHealed = rSelfHealJson.results.find((r: { agent: string }) => r.agent === 'codex');
+  assert.equal(codexHealed.status, 'ok');
+  assert.equal(codexHealed.attempts, 2);
+  assert.equal(codexHealed.retried, true);
+  assert.equal(codexHealed.error, null);
+  assert.equal(codexHealed.firstAttempt.status, 'error');
+  assert.equal(codexHealed.firstAttempt.exitCode, 1);
+  assert.match(codexHealed.firstAttempt.error, /cybersecurity risk/);
+
+  const rawR1 = path.join(reviewDir, 'round-1', 'raw');
+  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'blind-codex.md'), 'utf8'), 'Codex attempt 2 ok');
+  assert.match(fs.readFileSync(path.join(rawR1, 'blind-codex.attempt1.stdout'), 'utf8'), /cybersecurity risk/);
+  assert.match(fs.readFileSync(path.join(rawR1, 'blind-codex.attempt1.stderr'), 'utf8'), /attempt 1/);
+  assert.equal(fs.readFileSync(path.join(rawR1, 'blind-codex.attempt1.last.txt'), 'utf8'), 'attempt1 partial last msg');
+
+  // Verify timing shows (retry 1) and zero errors
+  const timingR1 = JSON.parse(runRunnerCli(['timing', '--review-dir', reviewDir], { cwd: repo, env: baseEnv }).stdout);
+  assert.match(timingR1.rounds[0].markdownLine, /`codex` `[^`]+ \(retry 1\)`/);
+  assert.deepEqual(timingR1.rounds[0].errors, []);
+  assert.equal(timingR1.rounds[0].errorsMarkdown, null);
+
+  // 1b. Non-empty .md backup (claude is_error=true with non-empty result text on attempt 1 -> backed up to raw/blind-claude.attempt1.md)
+  resetCounters();
+  const rClaudeHeal = runRunnerCli(
+    ['review', '--reviewers', 'claude', '--review-dir', reviewDir, '--round', '2', '--prompt-file', promptPath, '--retry-delay-ms', '0', '--cwd', repo, ...sandboxFallbackArgs],
+    { cwd: repo, env: { ...baseEnv, FAKE_CLAUDE_MODE: 'fail_once_safeguard' } },
+  );
+  assert.equal(rClaudeHeal.exitCode, 0, rClaudeHeal.stderr);
+  assert.equal(readCount('claude'), 2);
+  assert.equal(readAlerts().length, 0);
+  const rawR2 = path.join(reviewDir, 'round-2', 'raw');
+  assert.equal(fs.readFileSync(path.join(rawR2, 'blind-claude.attempt1.md'), 'utf8'), 'API Error: safeguards flagged this message');
+  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-2', 'blind-claude.md'), 'utf8'), 'Claude attempt 2 ok');
+
+  // Rerunning round 2 cleanly on attempt 1 must clear stale attempt1.* backups
+  resetCounters();
+  const rClaudeCleanRerun = runRunnerCli(
+    ['review', '--reviewers', 'claude', '--review-dir', reviewDir, '--round', '2', '--prompt-file', promptPath, '--retry-delay-ms', '0', '--cwd', repo, ...sandboxFallbackArgs],
+    { cwd: repo, env: baseEnv },
+  );
+  assert.equal(rClaudeCleanRerun.exitCode, 0, rClaudeCleanRerun.stderr);
+  assert.equal(fs.existsSync(path.join(rawR2, 'blind-claude.attempt1.md')), false);
+  assert.equal(fs.existsSync(path.join(rawR2, 'blind-claude.attempt1.stdout')), false);
+
+  // 1c. verify subcommand also self-heals on retry 1 with zero TG alerts and (retry 1) in timing
+  resetCounters();
+  const vPromptsDir = path.join(reviewDir, 'verify-prompts');
+  fs.mkdirSync(vPromptsDir, { recursive: true });
+  fs.writeFileSync(path.join(vPromptsDir, 'codex.txt'), 'Verify item 1');
+  const vSelfHeal = runRunnerCli(
+    ['verify', '--host', 'claude', '--review-dir', reviewDir, '--round', '1', '--prompts-dir', vPromptsDir, '--retry-delay-ms', '0', '--cwd', repo, ...sandboxFallbackArgs],
+    { cwd: repo, env: { ...baseEnv, FAKE_CODEX_MODE: 'fail_once_cyber' } },
+  );
+  assert.equal(vSelfHeal.exitCode, 0, vSelfHeal.stderr);
+  assert.equal(readCount('codex'), 2);
+  assert.equal(readAlerts().length, 0);
+  assert.equal(fs.existsSync(path.join(rawR1, 'verify-codex.attempt1.stdout')), true);
+  assert.equal(fs.readFileSync(path.join(reviewDir, 'round-1', 'verify-codex.md'), 'utf8'), 'Codex attempt 2 ok');
+  const timingAfterVerify = JSON.parse(runRunnerCli(['timing', '--review-dir', reviewDir], { cwd: repo, env: baseEnv }).stdout);
+  assert.match(timingAfterVerify.rounds[0].markdownLine, /质询 `[^`]+`（`codex` `[^`]+ \(retry 1\)`）/);
+
+  // 2a. Retry 1 still fails -> 2/3 partial degradation (exit 0, partial: true), error / errorsMarkdown / TG alert include both attempts
+  resetCounters();
+  const rPartialFail = runRunnerCli(
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '3', '--prompt-file', promptPath, '--retry-delay-ms', '0', '--cwd', repo, ...sandboxFallbackArgs],
+    { cwd: repo, env: { ...baseEnv, FAKE_CODEX_MODE: 'fail_twice' } },
+  );
+  assert.equal(rPartialFail.exitCode, 0, rPartialFail.stderr);
+  const rPartialJson = JSON.parse(rPartialFail.stdout);
+  assert.equal(rPartialJson.succeededCount, 2);
+  assert.equal(rPartialJson.failedCount, 1);
+  assert.equal(rPartialJson.partial, true);
+  assert.equal(readCount('codex'), 2);
+  const codexTwice = rPartialJson.results.find((r: { agent: string }) => r.agent === 'codex');
+  assert.equal(codexTwice.status, 'error');
+  assert.equal(codexTwice.attempts, 2);
+  assert.equal(codexTwice.retried, true);
+  assert.equal(codexTwice.firstAttempt.status, 'rate_limited');
+  assert.match(codexTwice.error, /重试1次仍失败/);
+  assert.match(codexTwice.error, /HTTP 429 quota exceeded on attempt 1/);
+  assert.match(codexTwice.error, /cybersecurity risk error on attempt 2/);
+  assert.equal(fs.existsSync(path.join(reviewDir, 'round-3', 'raw', 'blind-codex.attempt1.stderr')), true);
+
+  let alerts = readAlerts();
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0][0], /部分降级\(2\/3 成功/);
+  assert.match(alerts[0][0], /重试1次仍失败/);
+  assert.match(alerts[0][0], /HTTP 429 quota exceeded on attempt 1/);
+  assert.match(alerts[0][0], /cybersecurity risk error on attempt 2/);
+
+  const timingR3 = JSON.parse(runRunnerCli(['timing', '--review-dir', reviewDir], { cwd: repo, env: baseEnv }).stdout);
+  const round3Summary = timingR3.rounds.find((r: { round: number }) => r.round === 3);
+  assert.match(round3Summary.markdownLine, /`codex` `[^`]+ error \(retry 1\)`/);
+  assert.match(round3Summary.errorsMarkdown, /重试1次仍失败/);
+  assert.match(round3Summary.errorsMarkdown, /HTTP 429 quota exceeded on attempt 1/);
+  assert.match(round3Summary.errorsMarkdown, /cybersecurity risk error on attempt 2/);
+
+  // 2b. Retry 1 still fails on 2/3 reviewers (<2 succeeded) -> exit 2 with TG alert summarizing both attempts
+  resetCounters();
+  const rInsuffFail = runRunnerCli(
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '4', '--prompt-file', promptPath, '--retry-delay-ms', '0', '--cwd', repo, ...sandboxFallbackArgs],
+    { cwd: repo, env: { ...baseEnv, FAKE_CODEX_MODE: 'fail_twice', FAKE_AGY_MODE: 'fail_twice' } },
+  );
+  assert.equal(rInsuffFail.exitCode, 2);
+  const rInsuffJson = JSON.parse(rInsuffFail.stdout);
+  assert.equal(rInsuffJson.succeededCount, 1);
+  assert.equal(rInsuffJson.sufficient, false);
+  assert.equal(readCount('codex'), 2);
+  assert.equal(readCount('agy'), 2);
+  alerts = readAlerts();
+  assert.equal(alerts.length, 2);
+  assert.match(alerts[1][0], /阻断中止\(1\/3 成功/);
+  assert.match(alerts[1][0], /agy backend 503 attempt 1/);
+  assert.match(alerts[1][0], /agy backend 503 attempt 2/);
+
+  // 3a. Non-retryable: sandboxMode === 'unavailable' -> attempts === 1, retried === false, no attempt1.*
+  const noBwrapBin = makeTempDir(t, 'mrl-retry-nobwrap-');
+  writeExecutable(path.join(noBwrapBin, 'bwrap'), '#!/usr/bin/env bash\nexit 1\n');
+  const rUnavail = runRunnerCli(
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '5', '--prompt-file', promptPath, '--retry-delay-ms', '0', '--no-tg-alert', '--cwd', repo],
+    { cwd: repo, env: { ...baseEnv, PATH: `${noBwrapBin}:${baseEnv.PATH ?? ''}` } },
+  );
+  assert.equal(rUnavail.exitCode, 2);
+  const rUnavailJson = JSON.parse(rUnavail.stdout);
+  const agyUnavail = rUnavailJson.results.find((r: { agent: string }) => r.agent === 'agy');
+  assert.equal(agyUnavail.sandboxMode, 'unavailable');
+  assert.equal(agyUnavail.attempts, 1);
+  assert.equal(agyUnavail.retried, false);
+  assert.equal(agyUnavail.firstAttempt, undefined);
+  assert.equal(fs.existsSync(path.join(reviewDir, 'round-5', 'raw', 'blind-agy.attempt1.stderr')), false);
+
+  // 3b. Non-retryable: spawn ENOENT (both direct codex missing and bwrap-wrapped agy missing) -> attempts === 1, retried === false
+  const emptyBinDir = makeTempDir(t, 'mrl-retry-emptybin-');
+  // Provide only minimal system PATH excluding fakeBin (and ensure codex/agy aren't resolved by pointing to emptyBinDir + /usr/bin + /bin)
+  const enoentEnv = cleanTestEnv({
+    HOME: fakeHome,
+    PATH: `${emptyBinDir}:/usr/bin:/bin`,
+  });
+  // Verify codex is not in /usr/bin:/bin before testing direct ENOENT; if installed globally, shadow via non-existent command check only when absent
+  const codexInSys = spawnSync('which', ['codex'], { env: enoentEnv }).status === 0;
+  if (!codexInSys) {
+    const rEnoentCodex = runRunnerCli(
+      ['review', '--reviewers', 'codex', '--review-dir', reviewDir, '--round', '6', '--prompt-file', promptPath, '--retry-delay-ms', '0', '--no-tg-alert', '--cwd', repo],
+      { cwd: repo, env: enoentEnv },
+    );
+    assert.equal(rEnoentCodex.exitCode, 2);
+    const rEnoentCodexJson = JSON.parse(rEnoentCodex.stdout);
+    assert.equal(rEnoentCodexJson.results[0].attempts, 1);
+    assert.equal(rEnoentCodexJson.results[0].retried, false);
+    assert.equal(rEnoentCodexJson.results[0].firstAttempt, undefined);
+    assert.equal(fs.existsSync(path.join(reviewDir, 'round-6', 'raw', 'blind-codex.attempt1.stderr')), false);
+  }
+  const agyInSys = spawnSync('which', ['agy'], { env: enoentEnv }).status === 0;
+  if (!agyInSys) {
+    const rEnoentAgy = runRunnerCli(
+      ['review', '--reviewers', 'agy', '--review-dir', reviewDir, '--round', '7', '--prompt-file', promptPath, '--retry-delay-ms', '0', '--no-tg-alert', '--cwd', repo, ...sandboxFallbackArgs],
+      { cwd: repo, env: enoentEnv },
+    );
+    assert.equal(rEnoentAgy.exitCode, 2);
+    const rEnoentAgyJson = JSON.parse(rEnoentAgy.stdout);
+    assert.equal(rEnoentAgyJson.results[0].attempts, 1);
+    assert.equal(rEnoentAgyJson.results[0].retried, false);
+    assert.equal(rEnoentAgyJson.results[0].firstAttempt, undefined);
+    assert.equal(fs.existsSync(path.join(reviewDir, 'round-7', 'raw', 'blind-agy.attempt1.stderr')), false);
+  }
+
+  // 3c. Non-retryable: workspace mutated on attempt 1 -> diffGitSnapshots aborts retry immediately (count === 1, exit 3)
+  resetCounters();
+  const rMutNoRetry = runRunnerCli(
+    ['review', '--reviewers', 'codex', '--review-dir', reviewDir, '--round', '8', '--prompt-file', promptPath, '--retry-delay-ms', '0', '--no-tg-alert', '--cwd', repo],
+    { cwd: repo, env: { ...baseEnv, FAKE_CODEX_MODE: 'mutate_then_fail' } },
+  );
+  assert.equal(rMutNoRetry.exitCode, 3);
+  const rMutNoRetryJson = JSON.parse(rMutNoRetry.stdout);
+  assert.equal(rMutNoRetryJson.workspaceMutated, true);
+  assert.equal(readCount('codex'), 1);
+  assert.equal(rMutNoRetryJson.results[0].attempts, 1);
+  assert.equal(rMutNoRetryJson.results[0].retried, false);
+  assert.equal(rMutNoRetryJson.results[0].firstAttempt, undefined);
+  assert.equal(fs.existsSync(path.join(reviewDir, 'round-8', 'raw', 'blind-codex.attempt1.stderr')), false);
+  fs.rmSync(path.join(repo, 'mutated-on-attempt1.txt'), { force: true });
+
+  // 4a. --max-retries 0 disables automatic retry even when attempt 2 would have succeeded
+  resetCounters();
+  const rNoRetry = runRunnerCli(
+    ['review', '--host', 'claude', '--review-dir', reviewDir, '--round', '9', '--prompt-file', promptPath, '--max-retries', '0', '--retry-delay-ms', '0', '--cwd', repo, ...sandboxFallbackArgs],
+    { cwd: repo, env: { ...baseEnv, FAKE_CODEX_MODE: 'fail_once_cyber' } },
+  );
+  assert.equal(rNoRetry.exitCode, 0, rNoRetry.stderr);
+  const rNoRetryJson = JSON.parse(rNoRetry.stdout);
+  assert.equal(rNoRetryJson.partial, true);
+  assert.equal(rNoRetryJson.succeededCount, 2);
+  assert.equal(readCount('codex'), 1);
+  const codexNoRetry = rNoRetryJson.results.find((r: { agent: string }) => r.agent === 'codex');
+  assert.equal(codexNoRetry.status, 'error');
+  assert.equal(codexNoRetry.attempts, 1);
+  assert.equal(codexNoRetry.retried, false);
+  assert.equal(codexNoRetry.firstAttempt, undefined);
+  assert.doesNotMatch(codexNoRetry.error, /重试1次仍失败/);
+  assert.equal(fs.existsSync(path.join(reviewDir, 'round-9', 'raw', 'blind-codex.attempt1.stderr')), false);
+  alerts = readAlerts();
+  assert.equal(alerts.length, 3);
+
+  // 4b. Invalid --max-retries and --retry-delay-ms values fail closed with exit 1
+  for (const badArgs of [
+    ['--max-retries', '-1'],
+    ['--max-retries', '1.5'],
+    ['--max-retries', 'abc'],
+    ['--max-retries'],
+    ['--retry-delay-ms', '-5'],
+    ['--retry-delay-ms', 'nope'],
+  ]) {
+    const res = runRunnerCli(
+      ['review', '--reviewers', 'codex', '--review-dir', reviewDir, '--round', '10', '--prompt-file', promptPath, ...badArgs, '--cwd', repo],
+      { cwd: repo, env: baseEnv },
+    );
+    assert.equal(res.exitCode, 1, `expected exit 1 for ${badArgs.join(' ')}`);
+    assert.match(res.stderr, /non-negative integer/);
+  }
 });

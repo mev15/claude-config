@@ -61,6 +61,14 @@ export interface ParsedAgentResult {
   usage: Record<string, unknown> | null;
 }
 
+export interface ReviewerAttemptSummary {
+  status: Exclude<ReviewerStatus, 'ok'>;
+  durationMs: number;
+  exitCode: number | null;
+  sessionId: string | null;
+  error: string | null;
+}
+
 export interface ReviewerRunRecord {
   agent: AgentKind;
   status: ReviewerStatus;
@@ -80,6 +88,9 @@ export interface ReviewerRunRecord {
   rawStderrPath: string;
   error: string | null;
   usage: Record<string, unknown> | null;
+  attempts?: number;
+  retried?: boolean;
+  firstAttempt?: ReviewerAttemptSummary;
 }
 
 export interface RunManifest {
@@ -111,6 +122,8 @@ export interface TimingAgentStepRecord {
   exitCode: number | null;
   sessionId: string | null;
   error: string | null;
+  attempts?: number;
+  retried?: boolean;
 }
 
 export interface ReviewErrorRecord {
@@ -196,6 +209,9 @@ export interface GitWorkspaceSnapshot {
 
 const SESSION_MARKER_FILE = '.multi-review-session.json';
 export const DEFAULT_TIMEOUT_SEC = 2400;
+export const DEFAULT_MAX_RETRIES = 1;
+export const DEFAULT_RETRY_DELAY_MS = 3000;
+export const RATE_LIMIT_MIN_RETRY_DELAY_MS = 5000;
 const KILL_GRACE_MS = 5000;
 const MAX_MEMORY_CAPTURE_BYTES = 16 * 1024 * 1024;
 const MAX_SINGLE_LINE_BYTES = 2 * 1024 * 1024;
@@ -343,6 +359,51 @@ export function formatStatusLabel(status: Exclude<ReviewerStatus, 'ok'>): string
   if (status === 'rate_limited') return '429 (rate_limited)';
   if (status === 'timeout') return 'timeout';
   return 'error';
+}
+
+const NON_RETRYABLE_SPAWN_CODES = new Set(['ENOENT', 'E2BIG', 'EACCES', 'ENOEXEC']);
+
+export function computeRetryDelayMs(status: Exclude<ReviewerStatus, 'ok'>, retryDelayMs: number): number {
+  if (!Number.isFinite(retryDelayMs) || retryDelayMs <= 0) return 0;
+  if (status === 'rate_limited') {
+    return Math.max(retryDelayMs, RATE_LIMIT_MIN_RETRY_DELAY_MS);
+  }
+  return retryDelayMs;
+}
+
+export function isRetryableReviewerFailure(params: {
+  status: ReviewerStatus;
+  sandboxMode: SandboxMode;
+  ioError: boolean;
+  spawnErrorCode: string | null;
+  bwrapExecEnoent?: boolean;
+}): boolean {
+  if (params.status === 'ok') return false;
+  if (params.sandboxMode === 'unavailable') return false;
+  if (params.ioError) return false;
+  if (params.bwrapExecEnoent) return false;
+  if (params.spawnErrorCode && NON_RETRYABLE_SPAWN_CODES.has(params.spawnErrorCode)) return false;
+  return true;
+}
+
+export function formatRetriedFailureError(params: {
+  attempts: number;
+  firstAttempt: ReviewerAttemptSummary;
+  finalStatus: Exclude<ReviewerStatus, 'ok'>;
+  finalExitCode: number | null;
+  finalError: string | null;
+}): string {
+  const { attempts, firstAttempt, finalStatus, finalExitCode, finalError } = params;
+  const retryCount = Math.max(1, attempts - 1);
+  const a1Exit = firstAttempt.exitCode !== null ? `,exit=${firstAttempt.exitCode}` : '';
+  const a2Exit = finalExitCode !== null ? `,exit=${finalExitCode}` : '';
+  const a1Brief = sanitizeErrorForDisplay(firstAttempt.error, firstAttempt.status, 100);
+  const a2Brief = sanitizeErrorForDisplay(finalError, finalStatus, 100);
+  return `重试${retryCount}次仍失败 | attempt1(${firstAttempt.status}${a1Exit}): ${a1Brief} | attempt${attempts}(${finalStatus}${a2Exit}): ${a2Brief}`;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export function redactSecrets(text: string): string {
@@ -1800,6 +1861,7 @@ async function runProcess(params: {
   stdoutTruncated: boolean;
   stderrTruncated: boolean;
   ioError: string | null;
+  spawnErrorCode: string | null;
   durationMs: number;
 }> {
   const { spec, cwd, timeoutSec, rawStdoutPath, rawStderrPath, env } = params;
@@ -1818,6 +1880,7 @@ async function runProcess(params: {
       stdoutTruncated: false,
       stderrTruncated: false,
       ioError: `Failed to open ${rawStdoutPath}: ${err instanceof Error ? err.message : String(err)}`,
+      spawnErrorCode: null,
       durationMs: elapsedMs(start),
     };
   }
@@ -1837,6 +1900,7 @@ async function runProcess(params: {
       stdoutTruncated: false,
       stderrTruncated: false,
       ioError: `Failed to open ${rawStderrPath}: ${err instanceof Error ? err.message : String(err)}`,
+      spawnErrorCode: null,
       durationMs: elapsedMs(start),
     };
   }
@@ -1885,6 +1949,8 @@ async function runProcess(params: {
       });
     } catch (spawnErr) {
       const msg = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
+      const code = (spawnErr as NodeJS.ErrnoException)?.code;
+      const spawnErrorCode = typeof code === 'string' && code.trim() ? code.trim() : null;
       void Promise.all([closeStream(stdoutStream), closeStream(stderrStream)]).then(() => {
         resolve({
           exitCode: null,
@@ -1894,6 +1960,7 @@ async function runProcess(params: {
           stdoutTruncated: false,
           stderrTruncated: false,
           ioError,
+          spawnErrorCode,
           durationMs: elapsedMs(start),
         });
       });
@@ -2029,6 +2096,8 @@ async function runProcess(params: {
         if (stderrTruncated && stderrTail.length > 0) {
           stderrBuf = `${stderrBuf}\n...[stderr truncated]...\n${stderrTail.toString('utf8')}`;
         }
+        const errCode = (spawnErr as NodeJS.ErrnoException | undefined)?.code;
+        const spawnErrorCode = typeof errCode === 'string' && errCode.trim() ? errCode.trim() : null;
         resolve({
           exitCode,
           timedOut,
@@ -2037,6 +2106,7 @@ async function runProcess(params: {
           stdoutTruncated,
           stderrTruncated,
           ioError,
+          spawnErrorCode,
           durationMs: elapsedMs(start),
         });
       })();
@@ -2413,6 +2483,84 @@ async function fetchOpencodeExport(sessionId: string, cwd: string): Promise<unkn
   }
 }
 
+function backupAttemptArtifacts(params: {
+  roundDir: string;
+  rawDir: string;
+  filePrefix: 'blind' | 'verify';
+  agent: AgentKind;
+  attemptNumber: number;
+  outputPath: string;
+  rawStdoutPath: string;
+  rawStderrPath: string;
+  codexLastPath: string;
+}): string | null {
+  const {
+    roundDir,
+    rawDir,
+    filePrefix,
+    agent,
+    attemptNumber,
+    outputPath,
+    rawStdoutPath,
+    rawStderrPath,
+    codexLastPath,
+  } = params;
+
+  const baseBackup = path.join(rawDir, `${filePrefix}-${agent}.attempt${attemptNumber}`);
+  const pairs: Array<{ src: string; dest: string; skipEmpty?: boolean }> = [
+    { src: rawStdoutPath, dest: `${baseBackup}.stdout` },
+    { src: rawStderrPath, dest: `${baseBackup}.stderr` },
+    { src: codexLastPath, dest: `${baseBackup}.last.txt` },
+    { src: outputPath, dest: `${baseBackup}.md`, skipEmpty: true },
+  ];
+
+  try {
+    for (const { src, dest, skipEmpty } of pairs) {
+      assertSubpathContainedNoSymlink(src, roundDir);
+      assertSubpathContainedNoSymlink(dest, roundDir);
+
+      let srcStat: fs.Stats | null = null;
+      try {
+        srcStat = fs.lstatSync(src);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw err;
+      }
+      if (!srcStat.isFile()) {
+        throw new Error(`Artifact path "${src}" is not a regular file`);
+      }
+
+      if (skipEmpty && srcStat.size === 0) {
+        fs.rmSync(src, { force: true });
+        continue;
+      }
+
+      let destStat: fs.Stats | null = null;
+      try {
+        destStat = fs.lstatSync(dest);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+      if (destStat) {
+        if (!destStat.isFile()) {
+          throw new Error(`Backup path "${dest}" exists and is not a regular file`);
+        }
+        fs.rmSync(dest, { force: true });
+      }
+
+      fs.renameSync(src, dest);
+      try {
+        fs.chmodSync(dest, 0o600);
+      } catch {
+        // Ignore on virtual filesystems
+      }
+    }
+    return null;
+  } catch (err) {
+    return `Failed backing up attempt ${attemptNumber} artifacts for ${agent}: ${err instanceof Error ? err.message : String(err)}`;
+  }
+}
+
 async function runSingleReviewer(params: {
   agent: AgentKind;
   prompt: string;
@@ -2421,6 +2569,8 @@ async function runSingleReviewer(params: {
   filePrefix: 'blind' | 'verify';
   cwd: string;
   timeoutSec: number;
+  maxRetries: number;
+  retryDelayMs: number;
   snapshot: GitWorkspaceSnapshot;
   bwrapAvailable: boolean;
   allowUnsafeReadonly: boolean;
@@ -2433,6 +2583,8 @@ async function runSingleReviewer(params: {
     filePrefix,
     cwd,
     timeoutSec,
+    maxRetries,
+    retryDelayMs,
     snapshot,
     bwrapAvailable,
     allowUnsafeReadonly,
@@ -2443,6 +2595,7 @@ async function runSingleReviewer(params: {
   const rawStderrPath = path.join(rawDir, `${filePrefix}-${agent}.stderr`);
   const codexLastPath = path.join(rawDir, `${filePrefix}-${agent}.last.txt`);
   const config = detectAgentConfig(agent);
+  const overallStart = performance.now();
 
   const makeFailureRecord = (errMsg: string, sandboxMode: SandboxMode, durationMs = 0): ReviewerRunRecord => ({
     agent,
@@ -2463,6 +2616,8 @@ async function runSingleReviewer(params: {
     rawStderrPath,
     error: errMsg,
     usage: null,
+    attempts: 1,
+    retried: false,
   });
 
   const rawSpec = buildInvocation({
@@ -2501,11 +2656,21 @@ async function runSingleReviewer(params: {
     assertSubpathContainedNoSymlink(outputPath, roundDir);
     assertSubpathContainedNoSymlink(rawStdoutPath, roundDir);
     assertSubpathContainedNoSymlink(rawStderrPath, roundDir);
-    // Clear stale artifacts from any prior rerun of the same round so a failed run cannot read old output.
-    fs.rmSync(codexLastPath, { force: true });
-    fs.rmSync(outputPath, { force: true });
+
+    // Clear stale attempt backups from any prior rerun of this same round.
+    const staleAttemptRe = new RegExp(`^${filePrefix}-${agent}\\.attempt\\d+\\.(?:stdout|stderr|last\\.txt|md)$`);
+    for (const ent of fs.readdirSync(rawDir, { withFileTypes: true })) {
+      if (!staleAttemptRe.test(ent.name)) continue;
+      const stalePath = path.join(rawDir, ent.name);
+      assertSubpathContainedNoSymlink(stalePath, roundDir);
+      if (ent.isFile()) {
+        fs.rmSync(stalePath, { force: true });
+      }
+    }
 
     if (blockedReason) {
+      fs.rmSync(codexLastPath, { force: true });
+      fs.rmSync(outputPath, { force: true });
       tryWriteSecure(rawStdoutPath, '');
       tryWriteSecure(rawStderrPath, blockedReason);
       tryWriteSecure(outputPath, '');
@@ -2513,164 +2678,300 @@ async function runSingleReviewer(params: {
     }
 
     const reviewerEnv = buildReviewerEnv(agent, config.source, process.env);
-    const proc = await runProcess({ spec, cwd, timeoutSec, rawStdoutPath, rawStderrPath, env: reviewerEnv });
-    if (fs.existsSync(codexLastPath)) {
+
+    interface AttemptOutcome {
+      record: ReviewerRunRecord;
+      ioError: boolean;
+      spawnErrorCode: string | null;
+      bwrapExecEnoent: boolean;
+    }
+
+    const runSingleReviewerAttempt = async (): Promise<AttemptOutcome> => {
       try {
         assertSubpathContainedNoSymlink(codexLastPath, roundDir);
-        fs.chmodSync(codexLastPath, 0o600);
-      } catch {
-        // Ignore
-      }
-    }
+        assertSubpathContainedNoSymlink(outputPath, roundDir);
+        assertSubpathContainedNoSymlink(rawStdoutPath, roundDir);
+        assertSubpathContainedNoSymlink(rawStderrPath, roundDir);
+        // Clear stale artifacts before each attempt so a failed attempt cannot read old output.
+        fs.rmSync(codexLastPath, { force: true });
+        fs.rmSync(outputPath, { force: true });
 
-    let effectiveStdout = proc.stdout;
-    let truncationError: string | null = null;
-    if (proc.stdoutTruncated && !proc.timedOut && !proc.ioError) {
-      const recovered = await readTruncatedStreamSummary({ agent, rawStdoutPath });
-      if (recovered.ok) {
-        effectiveStdout = recovered.compactStdout;
-      } else {
-        truncationError = recovered.error;
-      }
-    }
+        const proc = await runProcess({ spec, cwd, timeoutSec, rawStdoutPath, rawStderrPath, env: reviewerEnv });
+        if (fs.existsSync(codexLastPath)) {
+          try {
+            assertSubpathContainedNoSymlink(codexLastPath, roundDir);
+            fs.chmodSync(codexLastPath, 0o600);
+          } catch {
+            // Ignore
+          }
+        }
 
-    let parsed: ParsedAgentResult;
-    if (proc.ioError) {
-      parsed = {
-        status: 'error',
-        text: '',
-        runtimeModel: null,
-        runtimeEffort: null,
-        modelSource: config.configuredModel ? 'config' : 'unknown',
-        effortSource: config.effort ? 'config' : 'unknown',
-        sessionId: null,
-        error: proc.ioError,
-        usage: null,
-      };
-    } else if (truncationError) {
-      // Preserve explicit stderr rate-limit classification (e.g. HTTP 429) even when stdout recovery failed.
-      const stderrStatus = proc.stderr.trim()
-        ? classifyError({
+        let effectiveStdout = proc.stdout;
+        let truncationError: string | null = null;
+        if (proc.stdoutTruncated && !proc.timedOut && !proc.ioError) {
+          const recovered = await readTruncatedStreamSummary({ agent, rawStdoutPath });
+          if (recovered.ok) {
+            effectiveStdout = recovered.compactStdout;
+          } else {
+            truncationError = recovered.error;
+          }
+        }
+
+        let parsed: ParsedAgentResult;
+        if (proc.ioError) {
+          parsed = {
+            status: 'error',
+            text: '',
+            runtimeModel: null,
+            runtimeEffort: null,
+            modelSource: config.configuredModel ? 'config' : 'unknown',
+            effortSource: config.effort ? 'config' : 'unknown',
+            sessionId: null,
+            error: proc.ioError,
+            usage: null,
+          };
+        } else if (truncationError) {
+          // Preserve explicit stderr rate-limit classification (e.g. HTTP 429) even when stdout recovery failed.
+          const stderrStatus = proc.stderr.trim()
+            ? classifyError({
+                exitCode: proc.exitCode,
+                timedOut: proc.timedOut,
+                stdout: '',
+                stderr: proc.stderr,
+                parsedError: null,
+              })
+            : 'error';
+          const combinedError = proc.stderr.trim()
+            ? `${truncationError}; stderr: ${proc.stderr.trim().slice(-300)}`
+            : truncationError;
+          parsed = {
+            status: stderrStatus,
+            text: '',
+            runtimeModel: null,
+            runtimeEffort: null,
+            modelSource: config.configuredModel ? 'config' : 'unknown',
+            effortSource: config.effort ? 'config' : 'unknown',
+            sessionId: null,
+            error: combinedError,
+            usage: null,
+          };
+        } else if (agent === 'claude') {
+          const settings = readJsonSafe(config.source);
+          parsed = parseClaudeOutput({
+            stdout: effectiveStdout,
+            stderr: proc.stderr,
             exitCode: proc.exitCode,
             timedOut: proc.timedOut,
-            stdout: '',
+            settings,
+            env: process.env,
+          });
+        } else if (agent === 'codex') {
+          let lastMessageText = '';
+          if (fs.existsSync(codexLastPath)) {
+            assertSubpathContainedNoSymlink(codexLastPath, roundDir);
+            lastMessageText = fs.readFileSync(codexLastPath, 'utf8');
+          }
+          parsed = parseCodexOutput({
+            stdout: effectiveStdout,
             stderr: proc.stderr,
-            parsedError: null,
-          })
-        : 'error';
-      const combinedError = proc.stderr.trim()
-        ? `${truncationError}; stderr: ${proc.stderr.trim().slice(-300)}`
-        : truncationError;
-      parsed = {
-        status: stderrStatus,
-        text: '',
-        runtimeModel: null,
-        runtimeEffort: null,
-        modelSource: config.configuredModel ? 'config' : 'unknown',
-        effortSource: config.effort ? 'config' : 'unknown',
-        sessionId: null,
-        error: combinedError,
-        usage: null,
-      };
-    } else if (agent === 'claude') {
-      const settings = readJsonSafe(config.source);
-      parsed = parseClaudeOutput({
-        stdout: effectiveStdout,
-        stderr: proc.stderr,
-        exitCode: proc.exitCode,
-        timedOut: proc.timedOut,
-        settings,
-        env: process.env,
-      });
-    } else if (agent === 'codex') {
-      let lastMessageText = '';
-      if (fs.existsSync(codexLastPath)) {
-        assertSubpathContainedNoSymlink(codexLastPath, roundDir);
-        lastMessageText = fs.readFileSync(codexLastPath, 'utf8');
+            exitCode: proc.exitCode,
+            timedOut: proc.timedOut,
+            lastMessageText,
+            config,
+          });
+        } else if (agent === 'agy') {
+          parsed = parseAgyOutput({
+            stdout: effectiveStdout,
+            stderr: proc.stderr,
+            exitCode: proc.exitCode,
+            timedOut: proc.timedOut,
+            config,
+          });
+        } else {
+          // opencode: extract sessionID first, then export session to capture true runtime model/variant.
+          const preliminary = parseOpencodeOutput({
+            stdout: effectiveStdout,
+            stderr: proc.stderr,
+            exitCode: proc.exitCode,
+            timedOut: proc.timedOut,
+            config,
+          });
+          const exported = preliminary.sessionId ? await fetchOpencodeExport(preliminary.sessionId, cwd) : null;
+          parsed = parseOpencodeOutput({
+            stdout: effectiveStdout,
+            stderr: proc.stderr,
+            exitCode: proc.exitCode,
+            timedOut: proc.timedOut,
+            exportedSession: exported,
+            config,
+          });
+        }
+
+        // Isolate per-reviewer disk write errors so a single ENOSPC never rejects Promise.all
+        // or prevents sibling reviewers from finishing and post-run git snapshotting from executing.
+        const writeOutErr = tryWriteSecure(outputPath, parsed.text);
+        if (writeOutErr) {
+          parsed = {
+            ...parsed,
+            status: 'error',
+            error: parsed.error ? `${parsed.error}; ${writeOutErr}` : writeOutErr,
+          };
+        }
+
+        const hasConfirmedRuntimeModel = parsed.modelSource === 'runtime' && Boolean(parsed.runtimeModel);
+        const confirmedRuntimeModel = hasConfirmedRuntimeModel ? parsed.runtimeModel : null;
+        const model = confirmedRuntimeModel ?? config.configuredModel ?? 'unknown';
+        const modelSource: MetadataSource = hasConfirmedRuntimeModel
+          ? 'runtime'
+          : config.configuredModel
+            ? 'config'
+            : 'unknown';
+
+        const hasConfirmedRuntimeEffort = parsed.effortSource === 'runtime' && Boolean(parsed.runtimeEffort);
+        const effort = parsed.runtimeEffort ?? config.effort ?? 'default';
+        const effortSource: MetadataSource = hasConfirmedRuntimeEffort
+          ? 'runtime'
+          : parsed.runtimeEffort || config.effort
+            ? 'config'
+            : 'unknown';
+
+        const bwrapExecEnoent =
+          sandboxMode === 'os-bwrap-ro' &&
+          proc.exitCode !== 0 &&
+          !proc.stdout.trim() &&
+          /^bwrap:\s+execvp\b.*No such file or directory/im.test(proc.stderr);
+
+        return {
+          record: {
+            agent,
+            status: parsed.status,
+            configuredModel: config.configuredModel,
+            runtimeModel: confirmedRuntimeModel,
+            model,
+            modelSource,
+            effort,
+            effortSource,
+            sandboxMode,
+            durationMs: proc.durationMs,
+            exitCode: proc.exitCode,
+            timedOut: proc.timedOut,
+            sessionId: parsed.sessionId,
+            outputPath,
+            rawStdoutPath,
+            rawStderrPath,
+            error: parsed.error,
+            usage: parsed.usage,
+          },
+          ioError: Boolean(proc.ioError || writeOutErr),
+          spawnErrorCode: proc.spawnErrorCode,
+          bwrapExecEnoent,
+        };
+      } catch (err) {
+        return {
+          record: makeFailureRecord(
+            `Unexpected reviewer error (${agent}): ${err instanceof Error ? err.message : String(err)}`,
+            sandboxMode,
+          ),
+          ioError: true,
+          spawnErrorCode: null,
+          bwrapExecEnoent: false,
+        };
       }
-      parsed = parseCodexOutput({
-        stdout: effectiveStdout,
-        stderr: proc.stderr,
-        exitCode: proc.exitCode,
-        timedOut: proc.timedOut,
-        lastMessageText,
-        config,
+    };
+
+    const maxAttempts = 1 + Math.max(0, maxRetries);
+    let firstAttempt: ReviewerAttemptSummary | undefined;
+    let lastOutcome = await runSingleReviewerAttempt();
+    let attempts = 1;
+
+    while (attempts < maxAttempts) {
+      const current = lastOutcome.record;
+      if (
+        !isRetryableReviewerFailure({
+          status: current.status,
+          sandboxMode: current.sandboxMode,
+          ioError: lastOutcome.ioError,
+          spawnErrorCode: lastOutcome.spawnErrorCode,
+          bwrapExecEnoent: lastOutcome.bwrapExecEnoent,
+        })
+      ) {
+        break;
+      }
+
+      // Fail-closed workspace mutation guard before retrying: never retry if workspace changed.
+      const preRetrySnap = captureGitSnapshot(cwd, reviewDir);
+      if (!preRetrySnap.isGitRepo || preRetrySnap.error || diffGitSnapshots(snapshot, preRetrySnap).length > 0) {
+        break;
+      }
+
+      const failedStatus = current.status as Exclude<ReviewerStatus, 'ok'>;
+      if (!firstAttempt) {
+        firstAttempt = {
+          status: failedStatus,
+          durationMs: current.durationMs,
+          exitCode: current.exitCode,
+          sessionId: current.sessionId,
+          error: current.error,
+        };
+      }
+
+      const delayMs = computeRetryDelayMs(failedStatus, retryDelayMs);
+      if (delayMs > 0) {
+        await sleepMs(delayMs);
+        const postDelaySnap = captureGitSnapshot(cwd, reviewDir);
+        if (!postDelaySnap.isGitRepo || postDelaySnap.error || diffGitSnapshots(snapshot, postDelaySnap).length > 0) {
+          break;
+        }
+      }
+
+      const backupErr = backupAttemptArtifacts({
+        roundDir,
+        rawDir,
+        filePrefix,
+        agent,
+        attemptNumber: attempts,
+        outputPath,
+        rawStdoutPath,
+        rawStderrPath,
+        codexLastPath,
       });
-    } else if (agent === 'agy') {
-      parsed = parseAgyOutput({
-        stdout: effectiveStdout,
-        stderr: proc.stderr,
-        exitCode: proc.exitCode,
-        timedOut: proc.timedOut,
-        config,
-      });
-    } else {
-      // opencode: extract sessionID first, then export session to capture true runtime model/variant.
-      const preliminary = parseOpencodeOutput({
-        stdout: effectiveStdout,
-        stderr: proc.stderr,
-        exitCode: proc.exitCode,
-        timedOut: proc.timedOut,
-        config,
-      });
-      const exported = preliminary.sessionId ? await fetchOpencodeExport(preliminary.sessionId, cwd) : null;
-      parsed = parseOpencodeOutput({
-        stdout: effectiveStdout,
-        stderr: proc.stderr,
-        exitCode: proc.exitCode,
-        timedOut: proc.timedOut,
-        exportedSession: exported,
-        config,
-      });
+      if (backupErr) {
+        lastOutcome = {
+          ...lastOutcome,
+          ioError: true,
+          record: {
+            ...current,
+            error: current.error ? `${current.error}; ${backupErr}` : backupErr,
+          },
+        };
+        break;
+      }
+
+      attempts += 1;
+      lastOutcome = await runSingleReviewerAttempt();
     }
 
-    // Isolate per-reviewer disk write errors so a single ENOSPC never rejects Promise.all
-    // or prevents sibling reviewers from finishing and post-run git snapshotting from executing.
-    const writeOutErr = tryWriteSecure(outputPath, parsed.text);
-    if (writeOutErr) {
-      parsed = {
-        ...parsed,
-        status: 'error',
-        error: parsed.error ? `${parsed.error}; ${writeOutErr}` : writeOutErr,
-      };
-    }
-
-    const hasConfirmedRuntimeModel = parsed.modelSource === 'runtime' && Boolean(parsed.runtimeModel);
-    const confirmedRuntimeModel = hasConfirmedRuntimeModel ? parsed.runtimeModel : null;
-    const model = confirmedRuntimeModel ?? config.configuredModel ?? 'unknown';
-    const modelSource: MetadataSource = hasConfirmedRuntimeModel
-      ? 'runtime'
-      : config.configuredModel
-        ? 'config'
-        : 'unknown';
-
-    const hasConfirmedRuntimeEffort = parsed.effortSource === 'runtime' && Boolean(parsed.runtimeEffort);
-    const effort = parsed.runtimeEffort ?? config.effort ?? 'default';
-    const effortSource: MetadataSource = hasConfirmedRuntimeEffort
-      ? 'runtime'
-      : parsed.runtimeEffort || config.effort
-        ? 'config'
-        : 'unknown';
+    const retried = attempts > 1;
+    const finalRecord = lastOutcome.record;
+    const totalDurationMs = retried ? elapsedMs(overallStart) : finalRecord.durationMs;
+    const finalError =
+      retried && finalRecord.status !== 'ok' && firstAttempt
+        ? formatRetriedFailureError({
+            attempts,
+            firstAttempt,
+            finalStatus: finalRecord.status,
+            finalExitCode: finalRecord.exitCode,
+            finalError: finalRecord.error,
+          })
+        : finalRecord.error;
 
     return {
-      agent,
-      status: parsed.status,
-      configuredModel: config.configuredModel,
-      runtimeModel: confirmedRuntimeModel,
-      model,
-      modelSource,
-      effort,
-      effortSource,
-      sandboxMode,
-      durationMs: proc.durationMs,
-      exitCode: proc.exitCode,
-      timedOut: proc.timedOut,
-      sessionId: parsed.sessionId,
-      outputPath,
-      rawStdoutPath,
-      rawStderrPath,
-      error: parsed.error,
-      usage: parsed.usage,
+      ...finalRecord,
+      durationMs: totalDurationMs,
+      error: finalError,
+      attempts,
+      retried,
+      ...(retried && firstAttempt ? { firstAttempt } : {}),
     };
   } catch (err) {
     return makeFailureRecord(
@@ -2812,6 +3113,27 @@ function getNumberFlag(flags: Record<string, string | boolean>, key: string, fal
   return n;
 }
 
+function getNonNegativeIntFlag(
+  flags: Record<string, string | boolean>,
+  key: string,
+  fallback: number,
+): number {
+  const val = flags[key];
+  if (val === undefined) return fallback;
+  if (typeof val !== 'string' || !val.trim()) {
+    throw new Error(`Flag --${key} must be a non-negative integer, got "${String(val)}"`);
+  }
+  const raw = val.trim();
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`Flag --${key} must be a non-negative integer, got "${raw}"`);
+  }
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw new Error(`Flag --${key} must be a non-negative integer, got "${raw}"`);
+  }
+  return n;
+}
+
 const DEFAULT_TG_SEND_FALLBACK_PATH = '/usr/local/bin/tg-send';
 const TG_ALERT_TIMEOUT_MS = 15_000;
 const TG_ALERT_MAX_CHARS = 3500;
@@ -2926,7 +3248,8 @@ export function buildTgAlertMessage(params: {
     for (const rec of failedResults) {
       const status = rec.status as Exclude<ReviewerStatus, 'ok'>;
       const exitPart = rec.exitCode !== null ? `, exit=${rec.exitCode}` : '';
-      const detail = sanitizeErrorForDisplay(rec.error, status, 240);
+      const maxDetailLen = rec.retried ? 300 : 240;
+      const detail = sanitizeErrorForDisplay(rec.error, status, maxDetailLen);
       lines.push(`- ${rec.agent} [${formatStatusLabel(status)}] (${formatDuration(rec.durationMs)}${exitPart}): ${detail}`);
     }
   }
@@ -3026,8 +3349,8 @@ Usage: node --experimental-strip-types --no-warnings review-runner.ts <command> 
 Commands:
   detect   --host <agent> [--reviewers <csv>] [--allow-self]
   prepare  --review-dir <dir> --base <ref> [--head <ref>] [--include-working-tree] [--scope both|test|code] [--cwd <dir>]
-  review   --review-dir <dir> --round <N> --prompt-file <path> (--host <agent> | --reviewers <csv>) [--allow-self] [--allow-unsafe-readonly] [--timeout-sec 2400] [--no-tg-alert] [--tg-bot <name>] [--cwd <dir>]
-  verify   --review-dir <dir> --round <N> --prompts-dir <dir> [--host <agent>] [--min-success <N>] [--allow-unsafe-readonly] [--timeout-sec 2400] [--no-tg-alert] [--tg-bot <name>] [--cwd <dir>]
+  review   --review-dir <dir> --round <N> --prompt-file <path> (--host <agent> | --reviewers <csv>) [--allow-self] [--allow-unsafe-readonly] [--timeout-sec 2400] [--max-retries 1] [--retry-delay-ms 3000] [--no-tg-alert] [--tg-bot <name>] [--cwd <dir>]
+  verify   --review-dir <dir> --round <N> --prompts-dir <dir> [--host <agent>] [--min-success <N>] [--allow-unsafe-readonly] [--timeout-sec 2400] [--max-retries 1] [--retry-delay-ms 3000] [--no-tg-alert] [--tg-bot <name>] [--cwd <dir>]
   timing   --review-dir <dir>
 
 Exit codes:
@@ -3186,6 +3509,8 @@ async function handleReview(flags: Record<string, string | boolean>): Promise<nu
   const allowSelf = getBooleanFlag(flags, 'allow-self');
   const allowUnsafeReadonly = getBooleanFlag(flags, 'allow-unsafe-readonly');
   const timeoutSec = getNumberFlag(flags, 'timeout-sec', DEFAULT_TIMEOUT_SEC);
+  const maxRetries = getNonNegativeIntFlag(flags, 'max-retries', DEFAULT_MAX_RETRIES);
+  const retryDelayMs = getNonNegativeIntFlag(flags, 'retry-delay-ms', DEFAULT_RETRY_DELAY_MS);
   const cwd = path.resolve(getStringFlag(flags, 'cwd') ?? process.cwd());
   const tgAlertConfig = resolveTgAlertConfig(flags);
 
@@ -3241,6 +3566,8 @@ async function handleReview(flags: Record<string, string | boolean>): Promise<nu
         filePrefix: 'blind',
         cwd,
         timeoutSec,
+        maxRetries,
+        retryDelayMs,
         snapshot: beforeSnap,
         bwrapAvailable,
         allowUnsafeReadonly,
@@ -3337,6 +3664,8 @@ async function handleVerify(flags: Record<string, string | boolean>): Promise<nu
   const hostRaw = getStringFlag(flags, 'host');
   const allowUnsafeReadonly = getBooleanFlag(flags, 'allow-unsafe-readonly');
   const timeoutSec = getNumberFlag(flags, 'timeout-sec', DEFAULT_TIMEOUT_SEC);
+  const maxRetries = getNonNegativeIntFlag(flags, 'max-retries', DEFAULT_MAX_RETRIES);
+  const retryDelayMs = getNonNegativeIntFlag(flags, 'retry-delay-ms', DEFAULT_RETRY_DELAY_MS);
   const cwd = path.resolve(getStringFlag(flags, 'cwd') ?? process.cwd());
   const tgAlertConfig = resolveTgAlertConfig(flags);
 
@@ -3411,6 +3740,8 @@ async function handleVerify(flags: Record<string, string | boolean>): Promise<nu
         filePrefix: 'verify',
         cwd,
         timeoutSec,
+        maxRetries,
+        retryDelayMs,
         snapshot: beforeSnap,
         bwrapAvailable,
         allowUnsafeReadonly,
@@ -3541,6 +3872,25 @@ function parsePhaseManifest(params: {
       typeof rec.sessionId === 'string' && rec.sessionId.trim() ? rec.sessionId.trim() : null;
     const error =
       typeof rec.error === 'string' && rec.error.trim() ? rec.error.trim() : null;
+    let attempts: number | undefined;
+    if (rec.attempts !== undefined) {
+      if (typeof rec.attempts !== 'number' || !Number.isInteger(rec.attempts) || rec.attempts < 1) {
+        throw new Error(
+          `Manifest "${manifestPath}" results[${i}] has invalid attempts "${String(rec.attempts)}"`,
+        );
+      }
+      attempts = rec.attempts;
+    }
+    let retried: boolean | undefined;
+    if (rec.retried !== undefined) {
+      if (typeof rec.retried !== 'boolean') {
+        throw new Error(
+          `Manifest "${manifestPath}" results[${i}] has invalid retried "${String(rec.retried)}"`,
+        );
+      }
+      retried = rec.retried;
+    }
+    const effectiveRetried = retried === true || (attempts !== undefined && attempts > 1);
     results.push({
       agent: rec.agent,
       status: rec.status,
@@ -3549,6 +3899,8 @@ function parsePhaseManifest(params: {
       exitCode,
       sessionId,
       error,
+      ...(attempts !== undefined ? { attempts } : {}),
+      ...(retried !== undefined || effectiveRetried ? { retried: effectiveRetried } : {}),
     });
   }
 
@@ -3574,7 +3926,11 @@ function parsePhaseManifest(params: {
   const duration = formatDuration(durationMs);
   const phaseLabel = expectedPhase === 'review' ? '盲审' : '质询';
   const details = results
-    .map((r) => `\`${r.agent}\` \`${r.duration}${formatStatusSuffix(r.status)}\``)
+    .map((r) => {
+      const retryCount = r.retried ? Math.max(1, (r.attempts ?? 2) - 1) : 0;
+      const retrySuffix = retryCount > 0 ? ` (retry ${retryCount})` : '';
+      return `\`${r.agent}\` \`${r.duration}${formatStatusSuffix(r.status)}${retrySuffix}\``;
+    })
     .join(' · ');
   const markdown = details ? `${phaseLabel} \`${duration}\`（${details}）` : `${phaseLabel} \`${duration}\``;
 
