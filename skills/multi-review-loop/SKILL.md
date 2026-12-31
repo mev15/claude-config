@@ -2,7 +2,7 @@
 name: multi-review-loop
 description: "Use when code and/or tests are ready for independent multi-agent blind review. Automatically picks the other 3 external agents (from Claude/Codex/AGY/OpenCode) to blind-review in parallel, de-biased cross-checks missed Critical/Important findings, fixes in a loop, and posts one consolidated round-by-round PR comment. Triggers on 'multi review', '多模型 review', '多 agent review', '会审', '/multi-review-loop'."
 metadata:
-  version: "1.2.5"
+  version: "1.2.6"
 ---
 
 # Multi-Review Loop
@@ -22,14 +22,16 @@ metadata:
    - 所有平台均由 runner 在前后对 git 仓库身份、`HEAD` 与工作区文件哈希做强快照校验（fail-closed），任何变动立即以退出码 `3` 报错中止；`prepare` 会通过 `.multi-review-session.json` 标识校验目录归属，拒绝在仓库根目录或非空外部目录执行破坏性清理。
    - **会话落盘归档与记忆防污染**：四端外部 reviewer 均保留本地会话落盘（不使用 `--ephemeral` / `--no-session-persistence`），确保本地 Token 用量采集器可完整统计审查消耗；同时 runner 默认向子进程环境注入 `OPENVIKING_AUTO_CAPTURE=0`，防止盲审临时会话触发宿主记忆 Hook 污染长期记忆库。
    - **单点查证边界（禁止全量扫描/重脚本）**：外部 reviewer 仅允许静态源码 / `git` 阅读与针对 diff 涉及对象的**秒级单点只读核验**（如单个合约/区块/交易的 `cast call`、`debug_traceCall` 或窄窗口只读查询），**严禁**执行全量扫链、全历史事件拉取、批量遍历全量合约/市场的重算脚本、运行构建或测试套件（如 `cargo test` / `npm test`），或任何预计耗时超过 30 秒的重型命令；无法通过单点核验覆盖的全量风险，直接基于源码推论标注交由主控取证。
-4. **容错底线（至少 2 个成功）与异常可观测**：
-   - 多模型审查时，若 1 个 reviewer 遇 429 / 超时 / 异常，**本轮先用其余 2 个成功模型继续**，并在 PR 评论对应列明确标注 `⚠️ <原因>` 且在「本轮异常明细」中如实写明具体错误原因；
-   - 若成功数 `< 2`（只剩 1 个或 0 个），runner 返回退出码 `2`，**立即报错中止并汇报用户**（绝不静默降级或用内部代理顶替），除非本次明确指定了单模型审查（`--reviewers <one>`）；
-   - `review` / `verify` 只要出现任何 reviewer 异常（429 / 超时 / error）或工作区改动，runner 会自动调用本机 `tg-send`（默认 bot）发出报警通知（`tg-send` 缺失或发送失败只打 stderr 警告，不阻断审查；可用 `--no-tg-alert` 或 `MULTI_REVIEW_TG_ALERT=0` 关闭，用 `--tg-bot <name>` 切换 bot）。
+4. **容错底线（单次自动重试 + 至少 2 个成功）与异常可观测**：
+   - 单个 reviewer 遇可重试失败（`error` / `429` / `timeout`）时，runner 会在该 reviewer 自身并发分支内先执行 `diffGitSnapshots` 确认工作区零变动、将首次产物备份至 `raw/<prefix>-<agent>.attempt1.*`，再**原地自动重试 1 次**（默认 `--max-retries 1 --retry-delay-ms 3000`，`429` 退避至少 `5000ms`；不可恢复失败如 `sandboxMode === 'unavailable'`、`ENOENT`、磁盘/I/O 错误、非法路径或工作区被改动时**不重试**）。
+   - 若 Attempt 2 成功（`ok`），自动自愈并计入成功：不触发 `partial`、`errorsMarkdown` 或 `tg-send` 失败告警，`timing` 在该 Agent 耗时后标注 `(retry 1)`；
+   - 若重试 1 次后仍失败，多模型审查下只要其余仍有 ≥2 个成功，**本轮先用其余成功模型降级继续**（`partial: true`），并在 PR 评论对应列明确标注 `⚠️ <原因>` 且在「本轮异常明细」中如实写明两轮失败原因；
+   - 若最终成功数 `< 2`（只剩 1 个或 0 个），runner 返回退出码 `2`，**立即报错中止并汇报用户**（绝不静默降级或用内部代理顶替），除非本次明确指定了单模型审查（`--reviewers <one>`）；
+   - `review` / `verify` 在重试耗尽后仍存在任意 reviewer 异常（429 / 超时 / error）或工作区改动时，runner 会自动调用本机 `tg-send`（默认 bot）发出报警通知（附两轮失败原因汇总；`tg-send` 缺失或发送失败只打 stderr 警告，不阻断审查；可用 `--no-tg-alert` 或 `MULTI_REVIEW_TG_ALERT=0` 关闭，用 `--tg-bot <name>` 切换 bot）。
 5. **默认每轮联合审（`scope=both`）**：
    - 默认每轮同时审查源码与测试，报告拆分为 `Test` 与 `Code` 两区；修复时主控内部遵循「先补/修测试 → 再修源码」，**严禁为让测试通过而放宽断言迁就错代码**。
    - 纯 TDD 阶段（仅写了测试与 case 文档、尚未写实现）或用户明确要求时，使用 `--scope test`（只允许改测试，禁止改源码或跑测试）或 `--scope code`（只允许改源码，禁止改测试）。
-6. **主控独立取证，绝不盲从（生产频次门禁 + 反过度补丁）**：对每条发现（无论共识还是独报），主控必须回到源码与调用链核实真伪、区分「本次新引入」与「`origin/main` 既有债」（既有债另建 issue，不阻塞当前 PR）、核查 `Important` 在真实生产入口与运行环境下的可达性与发生频次；对仅靠人工 harness 构造的非生产理论极端窗口，直接驳回或降级备查，严禁为迎合单一 reviewer 反复叠加复杂状态机导致“补丁套补丁”。
+6. **主控独立取证，绝不盲从（生产频次门禁 + 反过度补丁 + 反自授豁免铁律）**：对每条发现（无论共识还是独报），主控必须回到源码与调用链核实真伪、区分「本次新引入」与「`origin/main` 既有债」（既有债另建 issue，不阻塞当前 PR）、核查 `Important` 在真实生产入口与运行环境下的可达性与发生频次；对仅靠人工 harness 构造的非生产理论极端窗口，直接驳回或降级备查，严禁为迎合单一 reviewer 反复叠加复杂状态机导致“补丁套补丁”。**反自授豁免铁律**：严禁主控仅凭 PR 正文或代码注释中**无人类明确拍板依据**（例如人类评论链接、显式审批记录或仓库既有架构文档）的 `已确认设计决策` / `Non-Goals` 驳回或降级外部 reviewer 的有效发现；对 `待 Review 重点核验的简化假设` 以及 Agent 自行引入的简化假设、静态白名单、阈值或跳过分支，必须与普通代码同等回源码与业务语义取证核验。
 
 ## Runner Location
 
@@ -150,7 +152,7 @@ $RUN_TS prepare \
 输出格式同 Round 1（分为 `## Test Findings` 与 `## Code Findings`，每项含 ID / Severity / Origin / Location / Root Cause / Trigger & Evidence / Suggested Fix）。
 ```
 
-执行并发盲审（所有 3 个外部 reviewer 并发跑，默认单模型 2400s 超时）：
+执行并发盲审（所有 3 个外部 reviewer 并发跑，默认单模型 2400s 超时；单模型遇可重试异常时 runner 默认在其自身并发分支内原地自动重试 1 次，可通过 `--max-retries <N>` / `--retry-delay-ms <ms>` 调整）：
 
 ```bash
 $RUN_TS review \
@@ -162,10 +164,10 @@ $RUN_TS review \
 ```
 
 检查退出码与输出的 `blind-manifest.json`：
-- 退出码 `0` 且 `partial: false`：3/3 全部成功，继续 Step 2。
-- 退出码 `0` 且 `partial: true`：2/3 成功（1 个 429/超时/异常），**本轮先用其余 2 个继续**（runner 已自动触发 `tg-send` 报警），并在 PR 评论同时写入缺席状态与 `timing` 提取的具体错误原因。
-- 退出码 `2`：有效 reviewer `< 2`（多模型模式下），**立即停止并向用户报错汇报**，附上 `blind-manifest.json` 中的具体错误原因。
-- 退出码 `3`：检测到工作区文件被改动，**立即停止并向用户汇报 `mutatedFiles`**。
+- 退出码 `0` 且 `partial: false`：3/3 全部成功（含单个模型经自动 retry 1 自愈成功的情形，该模型不触发 `partial` 或 `tg-send` 告警，首次日志保留于 `raw/blind-<agent>.attempt1.*`，`timing` 标注 `(retry 1)`），继续 Step 2。
+- 退出码 `0` 且 `partial: true`：2/3 成功（1 个模型经自动重试 1 次后仍 429/超时/异常，或属不可恢复失败），**本轮先用其余 2 个继续**（runner 已自动触发 `tg-send` 报警，汇总两轮失败原因），并在 PR 评论同时写入缺席状态与 `timing` 提取的具体错误原因。
+- 退出码 `2`：重试耗尽后有效 reviewer 仍 `< 2`（多模型模式下），**立即停止并向用户报错汇报**，附上 `blind-manifest.json` 中的两轮具体错误原因。
+- 退出码 `3`：检测到工作区文件被改动（发起重试前同样会立即中止不重试），**立即停止并向用户汇报 `mutatedFiles`**。
 
 读取全部成功 reviewer 的原始报告：`$REVIEW_DIR/round-<N>/blind-<agent>.md`。
 
@@ -225,9 +227,10 @@ $RUN_TS verify \
    - 确认为真实生产路径可达的实质缺陷（逻辑错/崩溃/数据损坏/资源持续泄漏/关键测试假阳性）→ **认可修复**；
    - 源码铁证不成立、或 `Important` 脱离仓库真实调用入口（如生产明确单实例却假设多实例并发、仅依赖不使用的回退实现或极罕见叠加窗口）→ **驳回或降级备查**（记明源码 `file:line` 与生产调用链依据）；
    - 确认是 `origin/main` 既有问题 → **另建独立 issue**，不阻塞当前 PR。
-3. **反过度补丁原则（保持简单）**：修复须直击核心问题并保持最小侵入度。**严禁为了消掉单个 reviewer 基于自定义 harness 构造的非生产理论挑刺，而在核心路径反复叠加复杂状态机/缓存表/兜底定时器**——这类过度补丁不仅拉高维护成本，还会在下一轮复审中引发真实交互回归（“补丁套补丁”）。
-4. **Minor 与越界建议**：不阻塞当前轮次，记录备查并在汇总中列出。
-5. **争议项（主控拿不准或涉及重大业务取舍）**：暂停并与用户讨论决定，不要擅自妥协。
+3. **反自授豁免铁律（严禁拿 Agent 自拟决策挡枪）**：主控在评估 Push back 或降级备查时，**严禁仅凭 PR 正文或代码注释中无人类明确拍板依据的 `已确认设计决策` / `Non-Goals` 驳回或降级外审有效发现**。仅当该条目附有明确的人类拍板依据（例如人类评论链接、显式审批记录或仓库既有架构文档）时才构成范围豁免；对 PR 正文中的 `待 Review 重点核验的简化假设` 以及 Agent 自拟的简化假设、静态白名单、阈值或跳过分支，必须与普通代码同等回到源码与业务语义取证核验。
+4. **反过度补丁原则（保持简单）**：修复须直击核心问题并保持最小侵入度。**严禁为了消掉单个 reviewer 基于自定义 harness 构造的非生产理论挑刺，而在核心路径反复叠加复杂状态机/缓存表/兜底定时器**——这类过度补丁不仅拉高维护成本，还会在下一轮复审中引发真实交互回归（“补丁套补丁”）。
+5. **Minor 与越界建议**：不阻塞当前轮次，记录备查并在汇总中列出。
+6. **争议项（主控拿不准或涉及重大业务取舍）**：暂停并与用户讨论决定，不要擅自妥协。
 
 ### Step 4: Fix, Commit & Enter Round N+1
 
@@ -330,8 +333,8 @@ $RUN_TS timing --review-dir "$REVIEW_DIR"
 
 | 问题 | 处理 |
 |---|---|
-| 1 个 reviewer 遇 429 / 超时 / 异常 | runner 返回退出码 `0` 且 `partial: true`，自动通过 `tg-send`（默认 bot）发送报警；本轮先用其余 2 个继续，并在 PR 评论同时标注 `⚠️ 429` / `⚠️ timeout` / `⚠️ error` 与 `timing` 产出的 `rounds[].errorsMarkdown` 具体错误原因；`claude` 已采用 `stream-json` 实时落盘，可在 `raw/blind-claude.stdout` 直接排查超时进度 |
-| 有效 reviewer 仅剩 1 个或 0 个 | runner 返回退出码 `2`，立即停止并汇报用户具体失败原因（不降级替代） |
+| 1 个 reviewer 遇 429 / 超时 / 异常 | runner 会先核验工作区零变动、将首次原始产物备份至 `raw/<prefix>-<agent>.attempt1.*`，并在该并发分支内自动原地重试 1 次（不可恢复失败如 `unavailable`/`ENOENT`/I/O 错/工作区被改不重试）。重试成功则自愈计入成功（`partial: false`、零失败告警、`timing` 标注 `(retry 1)`）；重试仍失败才按 2/3 降级返回退出码 `0` 且 `partial: true`，自动通过 `tg-send`（默认 bot）报警并在 `rounds[].errorsMarkdown` 中汇总两轮错误原因；`claude` 已采用 `stream-json` 实时落盘，可在 `raw/blind-claude.stdout`（及 `.attempt1.stdout`）直接排查超时进度 |
+| 有效 reviewer 仅剩 1 个或 0 个 | 重试耗尽后 runner 返回退出码 `2`，立即停止并汇报用户两轮具体失败原因（不降级替代） |
 | 检测到工作区文件被改动 | runner 返回退出码 `3`，立即停止，检查 `git diff` 与 `mutatedFiles` 汇报用户 |
 | `opencode` 报 401 或走错模型 | 检查 `~/.config/opencode/opencode.json` 中的默认 `model` 与凭证配置；runner 始终尊重各 CLI 自身默认配置 |
 | diff 超过 3000 行 | 按模块或目录拆分为多个 diff 分别审查，最后合并到同一份 PR 评论 |
